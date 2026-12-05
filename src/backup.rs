@@ -78,11 +78,28 @@ impl Ctx {
         }
     }
 
-    fn push_manifest(&self, m: &Manifest) -> Result<()> {
+    /// 最後に S3 へ送ったマニフェストが暗号化されていたかの記録。
+    /// ローカルのマニフェストと揃っているときだけ存在する (送信前に消し、送信後に書く)。
+    fn pushed_marker_path(&self) -> Result<PathBuf> {
+        let mut p = self.local_manifest_path()?.into_os_string();
+        p.push("-pushed");
+        Ok(PathBuf::from(p))
+    }
+
+    /// マニフェストを S3 に送る。前回送ったものと中身も暗号化の有無も同じなら何もしない
+    /// (変更の無い定期実行で S3 へのリクエストを出さないため)。送ったら true。
+    fn push_manifest(&self, m: &Manifest) -> Result<bool> {
         let mk = self.manifest_key();
         let plain = m.serialize();
         // 暗号化する対象が 1 つでもあれば、パス一覧を隠すためにマニフェストも暗号化する
-        let body = if self.cfg.any_encrypted() {
+        let encrypt = self.cfg.any_encrypted();
+        let marker = self.pushed_marker_path()?;
+        let flag: &[u8] = if encrypt { b"encrypted" } else { b"plain" };
+        let local = self.local_manifest_path()?;
+        if fs::read(&marker).ok().as_deref() == Some(flag) && fs::read(&local).ok().as_deref() == Some(&plain[..]) {
+            return Ok(false);
+        }
+        let body = if encrypt {
             let mut ct = Vec::new();
             crypto::encrypt_stream(&self.keys()?.content, mk.as_bytes(), &mut &plain[..], &mut ct)?;
             ct
@@ -90,9 +107,15 @@ impl Ctx {
             plain.clone()
         };
         let sha = sha256_hex(&body);
+        match fs::remove_file(&marker) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
         self.s3.put(&mk, body.len() as u64, &sha, &|| Ok(Box::new(io::Cursor::new(body.clone())) as Box<dyn Read>))?;
-        write_private(&self.local_manifest_path()?, &plain)?;
-        Ok(())
+        write_private(&local, &plain)?;
+        write_private(&marker, flag)?;
+        Ok(true)
     }
 }
 

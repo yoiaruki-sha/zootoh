@@ -111,7 +111,7 @@ sqlite = true
 
 | コマンド | 内容 |
 |---|---|
-| `zootoh backup [--dry-run]` | 変更されたファイルだけアップロード (サイズ・mtime で判定し、中身のハッシュが同じなら送らない) |
+| `zootoh backup [--dry-run]` | 変更されたファイルだけアップロード (サイズ・mtime で判定し、中身のハッシュが同じなら送らない)。何も変わっていなければ S3 へのリクエストは 0 回 |
 | `zootoh list [--all]` | S3 上のマニフェストにあるファイル一覧 |
 | `zootoh restore <dir> [--only <prefix>] [--all] [--overwrite]` | `<dir>/Users/...` のように元の絶対パス構造で復元 |
 | `zootoh key export` / `key import [--force]` | 鍵の書き出し・取り込み |
