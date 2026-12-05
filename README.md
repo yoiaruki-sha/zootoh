@@ -28,6 +28,13 @@ zootoh launchd 3600           # 1 時間ごとの LaunchAgent を書き出す (�
 AWS 認証情報は環境変数 (`AWS_ACCESS_KEY_ID` など) か `~/.aws/credentials` の `aws_profile` で指定したプロファイルから読みます。
 launchd から動かすときは環境変数が無いので `~/.aws/credentials` を使います。
 
+### 失敗に気づくために
+
+- launchd からは `zootoh backup --notify` で動く。エラーがあった回は macOS の通知を出す (初回は通知の許可を求められることがある)
+- ログには 1 回ごとに開始・終了の時刻と終了コードが残る (0: 成功、1: 一部のファイルでエラー、2: 全体が失敗)
+- 設定した対象が見つからない (移動・削除・外付けディスク未接続など) ときは、その対象だけ飛ばしてエラーに数え、ほかの対象は続ける。全対象が見つからなければ全体を失敗にする。見つからなかった対象のファイルは「ローカルに無い」の印を付けずにそのままにする
+- 暗号化する対象が無ければキーチェーンには触らない
+
 ### launchd と macOS のプライバシー保護
 
 `~/Documents` や `~/Desktop` などを対象にする場合、launchd から起動した `zootoh` は TCC によって読み取りを拒否されます。
@@ -111,11 +118,11 @@ sqlite = true
 
 | コマンド | 内容 |
 |---|---|
-| `zootoh backup [--dry-run]` | 変更されたファイルだけアップロード (サイズ・mtime で判定し、中身のハッシュが同じなら送らない)。何も変わっていなければ S3 へのリクエストは 0 回 |
+| `zootoh backup [--dry-run] [--notify]` | 変更されたファイルだけアップロード (サイズ・mtime で判定し、中身のハッシュが同じなら送らない)。何も変わっていなければ S3 へのリクエストは 0 回 |
 | `zootoh list [--all]` | S3 上のマニフェストにあるファイル一覧 |
-| `zootoh restore <dir> [--only <prefix>] [--all] [--overwrite]` | `<dir>/Users/...` のように元の絶対パス構造で復元 |
+| `zootoh restore <dir> [--only <prefix>] [--all] [--overwrite]` | `<dir>/Users/...` のように元の絶対パス構造で復元。中身がマニフェストのハッシュと合わないファイルは置かずにエラーにする |
 | `zootoh key export` / `key import [--force]` | 鍵の書き出し・取り込み |
-| `zootoh launchd <秒>` | LaunchAgent plist を `~/Library/LaunchAgents/local.zootoh.backup.plist` に書く |
+| `zootoh launchd <秒>` | LaunchAgent plist を `~/Library/LaunchAgents/local.zootoh.backup.plist` に書く (`backup --notify` で起動) |
 | `zootoh --version` | バージョンとビルド元のコミット (例: `zootoh 0.1.0 (c4a9e7c 2026-12-05)`、未コミットの変更を含むビルドは `-dirty`) |
 
 ## S3 上の配置

@@ -10,8 +10,11 @@ use std::path::PathBuf;
 /// バックアップ対象 1 つ (ファイルかディレクトリ) と、それに効く設定。
 #[derive(Debug)]
 pub struct Source {
-    /// 正規化済みの絶対パス
+    /// 正規化済みの絶対パス (`unavailable` のときは書かれたまま)
     pub path: PathBuf,
+    /// 設定を読んだ時点で見つからなかった・読めなかった理由。
+    /// その対象だけ飛ばしてエラーに数え、ほかの対象のバックアップは続ける。
+    pub unavailable: Option<String>,
     pub client_encryption: bool,
     /// 全体の exclude + この対象だけの exclude
     pub excludes: Vec<String>,
@@ -211,9 +214,9 @@ fn parse(text: &str) -> Result<Config> {
         if !r.path.is_absolute() {
             bail!("config line {ln}: source must be an absolute path: {}", r.path.display());
         }
-        let path = match fs::canonicalize(&r.path) {
-            Ok(c) => c,
-            Err(e) => bail!("config line {ln}: source {}: {e}", r.path.display()),
+        let (path, unavailable) = match fs::canonicalize(&r.path) {
+            Ok(c) => (c, None),
+            Err(e) => (r.path.clone(), Some(e.to_string())),
         };
         if let Some(prev) = sources.iter().find(|s| s.path == path) {
             bail!("config line {ln}: {} is listed more than once", prev.path.display());
@@ -226,12 +229,12 @@ fn parse(text: &str) -> Result<Config> {
             );
         };
         let sqlite = r.sqlite.unwrap_or(false);
-        if sqlite && !fs::metadata(&path)?.is_file() {
+        if sqlite && unavailable.is_none() && !fs::metadata(&path)?.is_file() {
             bail!("config line {ln}: sqlite = true needs a database file, not a directory: {}", path.display());
         }
         let mut ex = excludes.clone();
         ex.extend(r.excludes);
-        sources.push(Source { path, client_encryption: enc, excludes: ex, sqlite });
+        sources.push(Source { path, unavailable, client_encryption: enc, excludes: ex, sqlite });
     }
 
     Ok(Config {
@@ -313,6 +316,21 @@ mod tests {
         assert!(parse(&format!("{base}source = {0}\n[{0}]\n", d.display())).is_err());
         // 相対パス
         assert!(parse(&format!("{base}[relative/path]\n")).is_err());
+    }
+
+    #[test]
+    fn missing_source_is_kept_as_unavailable() {
+        let d = tmpdir("missing");
+        let gone = d.join("does-not-exist.db");
+        let text = format!(
+            "bucket = b\nregion = r\nclient_encryption = false\nsource = {}\n[{}]\nsqlite = true\n",
+            d.display(),
+            gone.display()
+        );
+        let c = parse(&text).unwrap();
+        assert!(c.sources[0].unavailable.is_none());
+        assert_eq!(c.sources[1].path, gone);
+        assert!(c.sources[1].unavailable.is_some());
     }
 
     #[test]

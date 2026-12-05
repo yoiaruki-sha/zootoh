@@ -131,8 +131,12 @@ fn restore_one(ctx: &Ctx, e: &Entry, target: &Path) -> Result<()> {
             sha256_file(&out)?.0
         };
         if sha != e.sha256 {
-            // 暗号化ありなら改ざんは AEAD で弾かれているので、ここに来るのはマニフェストより新しい版を拾ったとき
-            eprintln!("warning: {} content differs from manifest hash (newer upload or corruption)", target.display());
+            // 検証できない中身は置かない。暗号化ありなら改ざんは AEAD で弾かれているので、ここに来るのは
+            // 破損か、マニフェストを送る前に中断したバックアップがオブジェクトだけ上書きした場合
+            bail!(
+                "content does not match the manifest hash (corrupted, or overwritten by an interrupted backup); \
+                 not restored. Older versions may exist if bucket versioning is on"
+            );
         }
         let mtime = if e.mtime_s >= 0 {
             UNIX_EPOCH + Duration::new(e.mtime_s as u64, e.mtime_ns.clamp(0, 999_999_999) as u32)

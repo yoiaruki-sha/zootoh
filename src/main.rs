@@ -6,6 +6,7 @@ mod http;
 mod keychain;
 mod launchd;
 mod manifest;
+mod notify;
 mod restore;
 mod s3;
 mod sigv4;
@@ -21,7 +22,9 @@ zootoh — ローカルファイルを S3 にバックアップする
 
 使い方:
   zootoh init                       設定ファイルのひな形と暗号化鍵 (キーチェーン) を作る
-  zootoh backup [--dry-run]         変更されたファイルをアップロードする
+  zootoh backup [--dry-run] [--notify]
+                                    変更されたファイルをアップロードする
+                                    (--notify: 失敗したら macOS の通知を出す。launchd 用)
   zootoh list [--all]               バックアップ済みファイルの一覧 (--all で消えたものも)
   zootoh restore <dir> [--only <path-prefix>] [--all] [--overwrite]
                                     <dir> 配下に元の絶対パス構造で復元する
@@ -38,13 +41,28 @@ const VERSION: &str = concat!("zootoh ", env!("CARGO_PKG_VERSION"), " (", env!("
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let code = match run(&args) {
-        Ok(c) => c,
+    let is_backup = args.first().map(String::as_str) == Some("backup");
+    if is_backup {
+        // launchd のログは追記されていくので、1 回分の区切りと時刻を残す
+        println!("--- {} {VERSION} backup start", notify::local_time());
+    }
+    let (code, fatal) = match run(&args) {
+        Ok(c) => (c, None),
         Err(e) => {
             eprintln!("error: {e}");
-            2
+            (2, Some(e.to_string()))
         }
     };
+    if is_backup {
+        println!("--- {} backup end (exit {code})", notify::local_time());
+        if code != 0 && flag(&args, "--notify") {
+            let msg = match fatal {
+                Some(e) => format!("バックアップできませんでした: {e}"),
+                None => "一部のファイルでエラーがありました。~/Library/Logs/zootoh.log を確認してください".to_string(),
+            };
+            notify::send("zootoh", &msg);
+        }
+    }
     std::process::exit(code);
 }
 
@@ -58,10 +76,10 @@ fn run(args: &[String]) -> Result<i32> {
         Some("init") => init(),
         Some("backup") => {
             let cfg = config::load()?;
-            let need = cfg.any_encrypted();
+            let need = if cfg.any_encrypted() { backup::KeyNeed::Required } else { backup::KeyNeed::NotUsed };
             backup::run(&backup::Ctx::new(cfg, need)?, flag(rest, "--dry-run"))
         }
-        Some("list") => restore::list(&backup::Ctx::new(config::load()?, false)?, flag(rest, "--all")),
+        Some("list") => restore::list(&backup::Ctx::new(config::load()?, backup::KeyNeed::Optional)?, flag(rest, "--all")),
         Some("restore") => {
             let Some(dest) = rest.first().filter(|d| !d.starts_with("--")) else {
                 bail!("usage: zootoh restore <dir> [--only <path-prefix>] [--all] [--overwrite]");
@@ -73,7 +91,7 @@ fn run(args: &[String]) -> Result<i32> {
                 include_gone: flag(rest, "--all"),
                 overwrite: flag(rest, "--overwrite"),
             };
-            restore::run(&backup::Ctx::new(config::load()?, false)?, &opts)
+            restore::run(&backup::Ctx::new(config::load()?, backup::KeyNeed::Optional)?, &opts)
         }
         Some("key") => match rest.first().map(String::as_str) {
             Some("export") => {

@@ -17,6 +17,16 @@ use std::path::{Path, PathBuf};
 /// 何件アップロードするごとにマニフェストを途中保存するか。
 const CHECKPOINT_EVERY: u32 = 100;
 
+/// 暗号化鍵 (キーチェーン) をどう扱うか。
+pub enum KeyNeed {
+    /// 無ければエラー (暗号化する対象があるバックアップ)
+    Required,
+    /// あれば使う。読めなくても続ける (一覧・復元)
+    Optional,
+    /// キーチェーンに触らない (暗号化する対象が無いバックアップ)
+    NotUsed,
+}
+
 pub struct Ctx {
     pub cfg: Config,
     pub s3: S3,
@@ -24,13 +34,23 @@ pub struct Ctx {
 }
 
 impl Ctx {
-    /// `require_keys` のときは鍵が無ければエラー。そうでなければ鍵はあれば読む。
-    pub fn new(cfg: Config, require_keys: bool) -> Result<Ctx> {
+    pub fn new(cfg: Config, need: KeyNeed) -> Result<Ctx> {
         let creds = creds::load(&cfg.aws_profile)?;
-        let keys = match keychain::load()? {
-            Some(m) => Some(Keys::derive(&m)),
-            None if require_keys => bail!("no encryption key in keychain; run `zootoh init` or `zootoh key import`"),
-            None => None,
+        let keys = match need {
+            KeyNeed::NotUsed => None,
+            KeyNeed::Required => match keychain::load()? {
+                Some(m) => Some(Keys::derive(&m)),
+                None => bail!("no encryption key in keychain; run `zootoh init` or `zootoh key import`"),
+            },
+            // 暗号化したものが無ければ鍵は要らないので、読めなくても警告だけにする
+            // (必要になったファイルはそのファイルだけエラーになる)
+            KeyNeed::Optional => match keychain::load() {
+                Ok(m) => m.map(|m| Keys::derive(&m)),
+                Err(e) => {
+                    eprintln!("warning: {e}; encrypted files cannot be read");
+                    None
+                }
+            },
         };
         let s3 = S3 {
             bucket: cfg.bucket.clone(),
@@ -171,12 +191,29 @@ fn walk(path: &Path, excludes: &[String], roots: &HashSet<&Path>, out: &mut Vec<
     }
 }
 
+/// `path` が `root` 自身かその配下か (パス区切りの境界で比べる)。
+fn is_under(path: &[u8], root: &[u8]) -> bool {
+    let root = root.strip_suffix(b"/").unwrap_or(root);
+    path.starts_with(root) && (path.len() == root.len() || path[root.len()] == b'/')
+}
+
 enum Outcome {
     Unchanged,
     Uploaded(u64),
 }
 
 pub fn run(ctx: &Ctx, dry_run: bool) -> Result<i32> {
+    // S3 に触る前に、対象が 1 つでも残っているか確かめる
+    let mut errors = 0u64;
+    let (available, missing): (Vec<&Source>, Vec<&Source>) =
+        ctx.cfg.sources.iter().partition(|s| s.unavailable.is_none());
+    for src in &missing {
+        eprintln!("error: source {}: {} (skipped)", src.path.display(), src.unavailable.as_deref().unwrap_or(""));
+        errors += 1;
+    }
+    if available.is_empty() {
+        bail!("none of the configured sources are available; nothing was backed up");
+    }
     let _lock = lock()?;
     let local = ctx.local_manifest_path()?;
     let mut m = match fs::read(&local) {
@@ -188,10 +225,9 @@ pub fn run(ctx: &Ctx, dry_run: bool) -> Result<i32> {
         Err(e) => return Err(e.into()),
     };
 
-    let mut errors = 0u64;
-    let roots: HashSet<&Path> = ctx.cfg.sources.iter().map(|s| s.path.as_path()).collect();
+    let roots: HashSet<&Path> = available.iter().map(|s| s.path.as_path()).collect();
     let mut files: Vec<(PathBuf, &Source)> = Vec::new();
-    for src in &ctx.cfg.sources {
+    for src in available {
         let mut found = Vec::new();
         walk(&src.path, &src.excludes, &roots, &mut found, &mut errors);
         files.extend(found.into_iter().map(|p| (p, src)));
@@ -227,6 +263,10 @@ pub fn run(ctx: &Ctx, dry_run: bool) -> Result<i32> {
 
     let mut newly_gone = 0u64;
     for (k, e) in m.entries.iter_mut() {
+        // 今回見つからなかった対象の配下は、消えたのか一時的に見えないだけか分からないので印を変えない
+        if missing.iter().any(|s| is_under(k, s.path.as_os_str().as_bytes())) {
+            continue;
+        }
         let gone = !seen.contains(k);
         if gone && !e.gone {
             newly_gone += 1;
@@ -374,4 +414,18 @@ fn upload_encrypted(ctx: &Ctx, path: &Path, key: &[u8]) -> Result<Entry> {
     })();
     let _ = fs::remove_file(&tmp);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn under_root() {
+        assert!(is_under(b"/a/b/c", b"/a/b"));
+        assert!(is_under(b"/a/b", b"/a/b"));
+        assert!(is_under(b"/a/b/c", b"/a/b/"));
+        assert!(!is_under(b"/a/bc", b"/a/b"));
+        assert!(!is_under(b"/a", b"/a/b"));
+    }
 }

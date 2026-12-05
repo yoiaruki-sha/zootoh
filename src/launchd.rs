@@ -34,6 +34,7 @@ pub fn write(interval_secs: u64) -> Result<i32> {
     <array>
         <string>{exe}</string>
         <string>backup</string>
+        <string>--notify</string>
     </array>
     <key>StartInterval</key>
     <integer>{interval_secs}</integer>
