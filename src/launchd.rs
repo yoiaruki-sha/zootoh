@@ -6,6 +6,11 @@ use std::fs;
 
 pub const LABEL: &str = "local.zootoh.backup";
 
+/// launchd から動くときの出力先 (標準出力・標準エラー)。
+pub fn log_path() -> Result<std::path::PathBuf> {
+    Ok(home()?.join("Library/Logs/zootoh.log"))
+}
+
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
@@ -17,7 +22,7 @@ pub fn write(interval_secs: u64) -> Result<i32> {
     let exe = fs::canonicalize(std::env::current_exe()?)?;
     let exe = exe.to_str().ok_or("executable path is not UTF-8")?;
     let home = home()?;
-    let log = home.join("Library/Logs/zootoh.log");
+    let log = log_path()?;
     let log = log.to_str().ok_or("home path is not UTF-8")?;
     let dir = home.join("Library/LaunchAgents");
     fs::create_dir_all(&dir)?;

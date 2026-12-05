@@ -62,6 +62,9 @@ fn main() {
             };
             notify::send("zootoh", &msg);
         }
+        if let Ok(log) = launchd::log_path() {
+            notify::rotate_log_if_ours(&log);
+        }
     }
     std::process::exit(code);
 }
