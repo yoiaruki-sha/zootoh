@@ -116,6 +116,7 @@ sqlite = true
 | `zootoh restore <dir> [--only <prefix>] [--all] [--overwrite]` | `<dir>/Users/...` のように元の絶対パス構造で復元 |
 | `zootoh key export` / `key import [--force]` | 鍵の書き出し・取り込み |
 | `zootoh launchd <秒>` | LaunchAgent plist を `~/Library/LaunchAgents/local.zootoh.backup.plist` に書く |
+| `zootoh --version` | バージョンとビルド元のコミット (例: `zootoh 0.1.0 (c4a9e7c 2026-12-05)`、未コミットの変更を含むビルドは `-dirty`) |
 
 ## S3 上の配置
 

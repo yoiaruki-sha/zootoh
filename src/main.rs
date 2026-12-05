@@ -28,9 +28,13 @@ zootoh — ローカルファイルを S3 にバックアップする
   zootoh key export                 暗号化鍵を hex で標準出力に出す (別の安全な場所に保管用)
   zootoh key import [--force]       標準入力の hex 鍵をキーチェーンに入れる
   zootoh launchd <seconds>          定期実行用の LaunchAgent を書き出す
+  zootoh --version                  バージョンとビルド元の git コミットを表示する
 
 設定: ~/.config/zootoh/config (ZOOTOH_CONFIG で変更可)
 ";
+
+/// 例: `zootoh 0.1.0 (c4a9e7c 2026-12-05)`。コミットしていない変更を含むビルドは `-dirty` が付く。
+const VERSION: &str = concat!("zootoh ", env!("CARGO_PKG_VERSION"), " (", env!("ZOOTOH_GIT_INFO"), ")");
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -97,6 +101,10 @@ fn run(args: &[String]) -> Result<i32> {
                 bail!("usage: zootoh launchd <seconds>");
             };
             launchd::write(secs)
+        }
+        Some("-V" | "--version" | "version") => {
+            println!("{VERSION}");
+            Ok(0)
         }
         Some("-h" | "--help" | "help") | None => {
             print!("{USAGE}");
