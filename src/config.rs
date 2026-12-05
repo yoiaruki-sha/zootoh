@@ -1,4 +1,5 @@
 //! 設定ファイル (~/.config/zootoh/config)。`key = value` の行形式で、`source` と `exclude` は複数書ける。
+//! `[<絶対パス>]` の見出しで対象を足し、その下に対象ごとの設定 (暗号化の有無・除外・SQLite) を書ける。
 
 use crate::bail;
 use crate::s3::Sse;
@@ -6,37 +7,52 @@ use crate::util::{home, Result};
 use std::fs;
 use std::path::PathBuf;
 
+/// バックアップ対象 1 つ (ファイルかディレクトリ) と、それに効く設定。
+#[derive(Debug)]
+pub struct Source {
+    /// 正規化済みの絶対パス
+    pub path: PathBuf,
+    pub client_encryption: bool,
+    /// 全体の exclude + この対象だけの exclude
+    pub excludes: Vec<String>,
+    /// SQLite データベースとして一貫したスナップショットを取ってから送る (ファイルのみ)
+    pub sqlite: bool,
+}
+
 pub struct Config {
     pub bucket: String,
     pub region: String,
     /// 末尾スラッシュなし。空ならバケット直下。
     pub prefix: String,
-    pub sources: Vec<PathBuf>,
-    pub excludes: Vec<String>,
-    pub client_encryption: bool,
+    pub sources: Vec<Source>,
     pub sse: Sse,
     pub storage_class: Option<String>,
     pub aws_profile: String,
 }
 
+impl Config {
+    /// 1 つでもクライアント側暗号化する対象があるか。あればマニフェストも暗号化する。
+    pub fn any_encrypted(&self) -> bool {
+        self.sources.iter().any(|s| s.client_encryption)
+    }
+}
+
 pub const TEMPLATE: &str = "\
 # zootoh 設定ファイル
 # 書式: key = value  (# で始まる行はコメント)
+# [<絶対パス>] の見出しから下は、その対象だけの設定になる (見出しより前が全体設定)
 
 bucket = my-backup-bucket
 region = ap-northeast-1
 # バケット内の置き場所 (空ならバケット直下)
 prefix = zootoh/my-mac
 
-# バックアップ対象 (絶対パス、複数可)
-source = /Users/me/Documents/secret
-
-# 除外 (ファイル名・ディレクトリ名に対する glob、* と ? のみ、複数可)
+# 除外 (ファイル名・ディレクトリ名に対する glob、* と ? のみ、複数可)。全対象に効く
 exclude = .DS_Store
 exclude = *.tmp
 
-# クライアント側暗号化: true なら送る前に AES-256-GCM で暗号化し、ファイル名も隠す
-# (鍵は macOS キーチェーンに保存。zootoh init で作成)
+# クライアント側暗号化の既定値: true なら送る前に AES-256-GCM で暗号化し、ファイル名も隠す
+# (鍵は macOS キーチェーンに保存。zootoh init で作成)。対象ごとに上書きできる
 client_encryption = true
 
 # S3 側暗号化: none | s3 (SSE-S3) | kms (SSE-KMS)。client_encryption と併用できる
@@ -49,6 +65,20 @@ sse = s3
 
 # ~/.aws/credentials のプロファイル名
 aws_profile = default
+
+# バックアップ対象 (絶対パス、ファイルでもディレクトリでもよい、複数可)
+# 既定値のままでよければ 1 行で書ける
+source = /Users/me/Documents/secret
+
+# 対象ごとに設定を変えるときは見出しを使う。書ける key: client_encryption, exclude, sqlite
+# [/Users/me/Projects/notes]
+# client_encryption = false
+# exclude = node_modules
+
+# SQLite データベースは sqlite = true にすると、書き込み中でも壊れないスナップショットを送る
+# [/Users/me/.local/share/mytool/data.db]
+# sqlite = true
+# client_encryption = false
 ";
 
 pub fn path() -> Result<PathBuf> {
@@ -67,48 +97,93 @@ pub fn load() -> Result<Config> {
     parse(&text)
 }
 
+/// 読んだままの対象設定 (既定値の適用前)。
+struct RawSource {
+    path: PathBuf,
+    line: usize,
+    client_encryption: Option<bool>,
+    excludes: Vec<String>,
+    sqlite: Option<bool>,
+}
+
+fn parse_bool(k: &str, v: &str, line: usize) -> Result<bool> {
+    match v {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => bail!("config line {line}: {k} must be true or false"),
+    }
+}
+
 fn parse(text: &str) -> Result<Config> {
     let (mut bucket, mut region, mut prefix) = (None, None, String::new());
-    let (mut sources, mut excludes) = (Vec::new(), Vec::new());
+    let (mut raw_sources, mut excludes): (Vec<RawSource>, Vec<String>) = (Vec::new(), Vec::new());
     let mut client_encryption = None;
     let (mut sse, mut kms_key_id, mut storage_class) = (None, None, None);
     let mut aws_profile = "default".to_string();
+    // いま [見出し] の中なら、その対象の添字
+    let mut section: Option<usize> = None;
 
     for (i, raw) in text.lines().enumerate() {
+        let ln = i + 1;
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        if let Some(inner) = line.strip_prefix('[') {
+            let Some(p) = inner.strip_suffix(']') else {
+                bail!("config line {ln}: expected `[<absolute path>]`");
+            };
+            raw_sources.push(RawSource {
+                path: PathBuf::from(p.trim()),
+                line: ln,
+                client_encryption: None,
+                excludes: Vec::new(),
+                sqlite: None,
+            });
+            section = Some(raw_sources.len() - 1);
+            continue;
+        }
         let Some((k, v)) = line.split_once('=') else {
-            bail!("config line {}: expected `key = value`", i + 1);
+            bail!("config line {ln}: expected `key = value`");
         };
         let (k, v) = (k.trim(), v.trim().to_string());
+        if let Some(si) = section {
+            let s = &mut raw_sources[si];
+            match k {
+                "client_encryption" => s.client_encryption = Some(parse_bool(k, &v, ln)?),
+                "exclude" => s.excludes.push(v),
+                "sqlite" => s.sqlite = Some(parse_bool(k, &v, ln)?),
+                _ => bail!(
+                    "config line {ln}: `{k}` cannot be set per source (allowed: client_encryption, exclude, sqlite); \
+                     global settings must come before the first [section]"
+                ),
+            }
+            continue;
+        }
         match k {
             "bucket" => bucket = Some(v),
             "region" => region = Some(v),
             "prefix" => prefix = v.trim_matches('/').to_string(),
-            "source" => sources.push(PathBuf::from(v)),
+            "source" => raw_sources.push(RawSource {
+                path: PathBuf::from(v),
+                line: ln,
+                client_encryption: None,
+                excludes: Vec::new(),
+                sqlite: None,
+            }),
             "exclude" => excludes.push(v),
-            "client_encryption" => {
-                client_encryption = Some(match v.as_str() {
-                    "true" => true,
-                    "false" => false,
-                    _ => bail!("config line {}: client_encryption must be true or false", i + 1),
-                })
-            }
+            "client_encryption" => client_encryption = Some(parse_bool(k, &v, ln)?),
             "sse" => sse = Some(v),
             "kms_key_id" => kms_key_id = Some(v),
             "storage_class" => storage_class = Some(v),
             "aws_profile" => aws_profile = v,
-            _ => bail!("config line {}: unknown key `{k}`", i + 1),
+            "sqlite" => bail!("config line {ln}: `sqlite` must be set inside a [<path>] section"),
+            _ => bail!("config line {ln}: unknown key `{k}`"),
         }
     }
 
     let Some(bucket) = bucket else { bail!("config: `bucket` is required") };
     let Some(region) = region else { bail!("config: `region` is required") };
-    let Some(client_encryption) = client_encryption else {
-        bail!("config: `client_encryption` is required (true or false)")
-    };
     if bucket.is_empty() || !bucket.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-') {
         bail!("config: invalid bucket name");
     }
@@ -126,27 +201,44 @@ fn parse(text: &str) -> Result<Config> {
         "kms" => Sse::Kms(kms_key_id),
         other => bail!("config: sse must be none, s3 or kms (got `{other}`)"),
     };
-    if sources.is_empty() {
-        bail!("config: at least one `source` is required");
+    if raw_sources.is_empty() {
+        bail!("config: at least one `source` or [<path>] section is required");
     }
-    let mut canon = Vec::new();
-    for s in sources {
-        if !s.is_absolute() {
-            bail!("config: source must be an absolute path: {}", s.display());
+
+    let mut sources: Vec<Source> = Vec::new();
+    for r in raw_sources {
+        let ln = r.line;
+        if !r.path.is_absolute() {
+            bail!("config line {ln}: source must be an absolute path: {}", r.path.display());
         }
-        match fs::canonicalize(&s) {
-            Ok(c) => canon.push(c),
-            Err(e) => bail!("config: source {}: {e}", s.display()),
+        let path = match fs::canonicalize(&r.path) {
+            Ok(c) => c,
+            Err(e) => bail!("config line {ln}: source {}: {e}", r.path.display()),
+        };
+        if let Some(prev) = sources.iter().find(|s| s.path == path) {
+            bail!("config line {ln}: {} is listed more than once", prev.path.display());
         }
+        // 暗号化の有無は黙って決めない: 対象側か全体のどちらかで明示させる
+        let Some(enc) = r.client_encryption.or(client_encryption) else {
+            bail!(
+                "config line {ln}: client_encryption is not set for {} (set it globally or in its section)",
+                path.display()
+            );
+        };
+        let sqlite = r.sqlite.unwrap_or(false);
+        if sqlite && !fs::metadata(&path)?.is_file() {
+            bail!("config line {ln}: sqlite = true needs a database file, not a directory: {}", path.display());
+        }
+        let mut ex = excludes.clone();
+        ex.extend(r.excludes);
+        sources.push(Source { path, client_encryption: enc, excludes: ex, sqlite });
     }
 
     Ok(Config {
         bucket,
         region,
         prefix,
-        sources: canon,
-        excludes,
-        client_encryption,
+        sources,
         sse,
         storage_class,
         aws_profile,
@@ -157,15 +249,70 @@ fn parse(text: &str) -> Result<Config> {
 mod tests {
     use super::*;
 
+    fn tmpdir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("zootoh-cfg-{}-{name}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        fs::canonicalize(d).unwrap()
+    }
+
     #[test]
     fn parses_template_shape() {
         let text = TEMPLATE.replace("/Users/me/Documents/secret", "/tmp");
         let c = parse(&text).unwrap();
         assert_eq!(c.bucket, "my-backup-bucket");
         assert_eq!(c.prefix, "zootoh/my-mac");
-        assert!(c.client_encryption);
         assert_eq!(c.sse, Sse::S3);
-        assert_eq!(c.excludes, vec![".DS_Store", "*.tmp"]);
+        assert_eq!(c.sources.len(), 1);
+        assert!(c.sources[0].client_encryption);
+        assert!(!c.sources[0].sqlite);
+        assert_eq!(c.sources[0].excludes, vec![".DS_Store", "*.tmp"]);
+    }
+
+    #[test]
+    fn per_source_sections() {
+        let d = tmpdir("sections");
+        let db = d.join("data.db");
+        fs::write(&db, b"").unwrap();
+        let notes = d.join("notes");
+        fs::create_dir_all(&notes).unwrap();
+        let text = format!(
+            "bucket = b\nregion = r\nexclude = .DS_Store\nclient_encryption = true\n\
+             [{}]\nclient_encryption = false\nexclude = *.log\n\
+             [{}]\nsqlite = true\n",
+            notes.display(),
+            db.display()
+        );
+        let c = parse(&text).unwrap();
+        assert_eq!(c.sources.len(), 2);
+        assert_eq!(c.sources[0].path, notes);
+        assert!(!c.sources[0].client_encryption);
+        assert_eq!(c.sources[0].excludes, vec![".DS_Store", "*.log"]);
+        assert!(c.sources[1].client_encryption);
+        assert!(c.sources[1].sqlite);
+        assert!(c.any_encrypted());
+    }
+
+    #[test]
+    fn encryption_must_be_explicit() {
+        let d = tmpdir("explicit");
+        let ok = format!("bucket = b\nregion = r\n[{}]\nclient_encryption = false\n", d.display());
+        assert!(!parse(&ok).unwrap().any_encrypted());
+        let missing = format!("bucket = b\nregion = r\n[{}]\nexclude = x\n", d.display());
+        assert!(parse(&missing).is_err());
+    }
+
+    #[test]
+    fn rejects_bad_sections() {
+        let d = tmpdir("bad");
+        let base = "bucket = b\nregion = r\nclient_encryption = true\n";
+        // 見出しの後に全体設定
+        assert!(parse(&format!("{base}[{}]\nbucket = c\n", d.display())).is_err());
+        // ディレクトリに sqlite
+        assert!(parse(&format!("{base}[{}]\nsqlite = true\n", d.display())).is_err());
+        // 同じ対象を 2 回
+        assert!(parse(&format!("{base}source = {0}\n[{0}]\n", d.display())).is_err());
+        // 相対パス
+        assert!(parse(&format!("{base}[relative/path]\n")).is_err());
     }
 
     #[test]

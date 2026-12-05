@@ -4,6 +4,7 @@
 
 - S3 の署名 (SigV4)・HTTP クライアント・設定・マニフェスト・ファイル走査は自前実装
 - 外部クレートは暗号まわりだけ: `aes-gcm` / `aead` / `sha2` / `hmac` / `getrandom` (RustCrypto)、TLS に `rustls` (aws-lc-rs、ポスト量子鍵交換を優先) と `webpki-roots`
+- バックアップ対象はファイル・フォルダ単位で複数指定でき、対象ごとにクライアント側暗号化の有無・除外・SQLite スナップショットを選べる
 - 暗号化は 2 種類を選べる / 併用できる
   - `client_encryption = true`: 送る前に AES-256-GCM (1 MiB チャンクの STREAM 構成) で暗号化し、S3 のキー名も HMAC で不透明化する。鍵は macOS ログインキーチェーンにだけ置く
   - `sse = s3 | kms`: S3 側の暗号化 (SSE-S3 / SSE-KMS)
@@ -32,6 +33,48 @@ launchd から動かすときは環境変数が無いので `~/.aws/credentials`
 `~/Documents` や `~/Desktop` などを対象にする場合、launchd から起動した `zootoh` は TCC によって読み取りを拒否されます。
 システム設定 → プライバシーとセキュリティ → フルディスクアクセス に `~/.cargo/bin/zootoh` を追加してください。
 ログは `~/Library/Logs/zootoh.log` (ファイルパスが記録されます)。
+
+## 対象ごとの設定
+
+`[<絶対パス>]` の見出しを書くと、その下の行はその対象だけの設定になります。見出しより前が全体設定です。
+
+```ini
+bucket = my-backup-bucket
+region = ap-northeast-1
+prefix = zootoh/my-mac
+exclude = .DS_Store
+# 既定値。見出し側で上書きできる
+client_encryption = true
+sse = s3
+
+# 既定値のままなら 1 行で
+source = /Users/me/Documents/secret
+
+[/Users/me/Projects/notes]
+client_encryption = false
+# 全体の exclude に足される
+exclude = node_modules
+
+[/Users/me/.local/share/mytool/data.db]
+sqlite = true
+```
+
+- 行末コメントは書けない (`#` は行頭のみ)
+- 見出しの中で書けるのは `client_encryption`・`exclude`・`sqlite` だけ (`bucket` などを見出しの後に書くとエラー)
+- `client_encryption` は全体か見出しのどちらかで必ず明示する (どちらにも無ければエラー)
+- 対象が入れ子になっているとき (フォルダの中のファイルを別設定にしたいなど)、内側の対象は外側を走査するときに飛ばされ、内側の設定が使われる
+- 暗号化する対象が 1 つでもあれば、マニフェスト (パス一覧) は暗号化される。全対象が `client_encryption = false` のときだけ平文
+- `client_encryption = false` のファイルは `files/<絶対パス>` に置かれるので、パスは S3 上で見える
+
+### SQLite データベース (`sqlite = true`)
+
+使用中の DB ファイルをそのまま読むと、書き込み途中の状態や、WAL モードで `-wal` にしか入っていない更新を取りこぼします。
+`sqlite = true` の対象は macOS 同梱の `/usr/bin/sqlite3` の `.backup` で一貫したスナップショットを 1 ファイルに書き出してから送ります
+(他プロセスが書き込み中なら最大 30 秒待つ)。復元されるのはそのスナップショットで、`-wal` / `-shm` は不要です。
+
+- ファイルにだけ指定できる (フォルダはエラー)。フォルダの中に DB がある場合は、DB ファイルを別の見出しにする
+- 変更の判定は DB 本体と `-wal` の mtime。変わっていればスナップショットを取り、中身のハッシュが同じなら送らない
+- DB と同じフォルダを別の対象にしているなら、`exclude = *.db-wal` / `*.db-shm` などで付随ファイルを除外しておくとよい
 
 ## S3 側の推奨設定
 
@@ -97,6 +140,7 @@ AAD にヘッダーと S3 キーを含めるので、別オブジェクトとの
 - シンボリックリンクはたどらず、保存もしない。パーミッション・拡張属性は保存しない (mtime は復元する)
 - ローカルで消えたファイルは S3 からは消さない (マニフェストで「ローカルに無い」と印を付け、`--all` で復元可能)
 - `sse` や `storage_class` を変えても、既存オブジェクトは中身が変わるまで再送しない
+- 対象の `client_encryption` を切り替えると次回に送り直すが、前の形式のオブジェクトは S3 に残る (自動では消さない)
 
 ## テスト
 

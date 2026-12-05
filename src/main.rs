@@ -9,6 +9,7 @@ mod manifest;
 mod restore;
 mod s3;
 mod sigv4;
+mod sqlite;
 mod util;
 
 use std::io::{self, Read};
@@ -53,7 +54,7 @@ fn run(args: &[String]) -> Result<i32> {
         Some("init") => init(),
         Some("backup") => {
             let cfg = config::load()?;
-            let need = cfg.client_encryption;
+            let need = cfg.any_encrypted();
             backup::run(&backup::Ctx::new(cfg, need)?, flag(rest, "--dry-run"))
         }
         Some("list") => restore::list(&backup::Ctx::new(config::load()?, false)?, flag(rest, "--all")),

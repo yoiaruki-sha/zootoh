@@ -1,12 +1,12 @@
 //! バックアップ本体と、backup / restore / list 共通の文脈。
 
 use crate::bail;
-use crate::config::Config;
+use crate::config::{Config, Source};
 use crate::crypto::{self, Keys};
 use crate::manifest::{Entry, Manifest};
 use crate::s3::{S3, MAX_PUT};
 use crate::util::*;
-use crate::{creds, keychain};
+use crate::{creds, keychain, sqlite};
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufReader, BufWriter, Read};
@@ -81,7 +81,8 @@ impl Ctx {
     fn push_manifest(&self, m: &Manifest) -> Result<()> {
         let mk = self.manifest_key();
         let plain = m.serialize();
-        let body = if self.cfg.client_encryption {
+        // 暗号化する対象が 1 つでもあれば、パス一覧を隠すためにマニフェストも暗号化する
+        let body = if self.cfg.any_encrypted() {
             let mut ct = Vec::new();
             crypto::encrypt_stream(&self.keys()?.content, mk.as_bytes(), &mut &plain[..], &mut ct)?;
             ct
@@ -109,7 +110,8 @@ fn excluded(name: &[u8], excludes: &[String]) -> bool {
 }
 
 /// シンボリックリンクはたどらず、通常ファイルだけを集める。
-fn walk(path: &Path, excludes: &[String], out: &mut Vec<PathBuf>, errors: &mut u64) {
+/// 別の対象として設定されているパス (`roots`) に入ったら、そちらの設定に任せて飛ばす。
+fn walk(path: &Path, excludes: &[String], roots: &HashSet<&Path>, out: &mut Vec<PathBuf>, errors: &mut u64) {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) => {
@@ -132,8 +134,9 @@ fn walk(path: &Path, excludes: &[String], out: &mut Vec<PathBuf>, errors: &mut u
         for ent in rd {
             match ent {
                 Ok(ent) => {
-                    if !excluded(ent.file_name().as_bytes(), excludes) {
-                        walk(&ent.path(), excludes, out, errors);
+                    let p = ent.path();
+                    if !excluded(ent.file_name().as_bytes(), excludes) && !roots.contains(p.as_path()) {
+                        walk(&p, excludes, roots, out, errors);
                     }
                 }
                 Err(e) => {
@@ -163,16 +166,24 @@ pub fn run(ctx: &Ctx, dry_run: bool) -> Result<i32> {
     };
 
     let mut errors = 0u64;
-    let mut files = Vec::new();
+    let roots: HashSet<&Path> = ctx.cfg.sources.iter().map(|s| s.path.as_path()).collect();
+    let mut files: Vec<(PathBuf, &Source)> = Vec::new();
     for src in &ctx.cfg.sources {
-        walk(src, &ctx.cfg.excludes, &mut files, &mut errors);
+        let mut found = Vec::new();
+        walk(&src.path, &src.excludes, &roots, &mut found, &mut errors);
+        files.extend(found.into_iter().map(|p| (p, src)));
     }
 
     let mut seen = HashSet::new();
     let (mut uploaded, mut unchanged, mut bytes, mut since_checkpoint) = (0u64, 0u64, 0u64, 0u32);
-    for path in &files {
+    for (path, src) in &files {
         let key = path.as_os_str().as_bytes().to_vec();
-        match process(ctx, &mut m, path, &key, dry_run) {
+        let r = if src.sqlite {
+            process_sqlite(ctx, &mut m, path, &key, src, dry_run)
+        } else {
+            process(ctx, &mut m, path, &key, src, dry_run)
+        };
+        match r {
             Ok(Outcome::Unchanged) => unchanged += 1,
             Ok(Outcome::Uploaded(n)) => {
                 uploaded += 1;
@@ -211,10 +222,10 @@ pub fn run(ctx: &Ctx, dry_run: bool) -> Result<i32> {
     Ok(if errors > 0 { 1 } else { 0 })
 }
 
-fn process(ctx: &Ctx, m: &mut Manifest, path: &Path, key: &[u8], dry_run: bool) -> Result<Outcome> {
+fn process(ctx: &Ctx, m: &mut Manifest, path: &Path, key: &[u8], src: &Source, dry_run: bool) -> Result<Outcome> {
     let meta = fs::symlink_metadata(path)?;
     let (size, mtime_s, mtime_ns) = (meta.len(), meta.mtime(), meta.mtime_nsec());
-    let want_enc = ctx.cfg.client_encryption;
+    let want_enc = src.client_encryption;
 
     if let Some(e) = m.entries.get(key) {
         if e.size == size && e.mtime_s == mtime_s && e.mtime_ns == mtime_ns && e.encrypted == want_enc {
@@ -246,6 +257,48 @@ fn process(ctx: &Ctx, m: &mut Manifest, path: &Path, key: &[u8], dry_run: bool) 
     let n = entry.size;
     m.entries.insert(key.to_vec(), entry);
     Ok(Outcome::Uploaded(n))
+}
+
+/// SQLite: スナップショットを取ってから送る。変更検出は DB 本体と -wal の mtime で行う。
+fn process_sqlite(ctx: &Ctx, m: &mut Manifest, path: &Path, key: &[u8], src: &Source, dry_run: bool) -> Result<Outcome> {
+    let (mtime_s, mtime_ns) = sqlite::stamp(path)?;
+    let want_enc = src.client_encryption;
+    if let Some(e) = m.entries.get(key) {
+        if e.mtime_s == mtime_s && e.mtime_ns == mtime_ns && e.encrypted == want_enc {
+            return Ok(Outcome::Unchanged);
+        }
+    }
+    if dry_run {
+        println!("would snapshot and upload {} (sqlite)", path.display());
+        return Ok(Outcome::Uploaded(fs::metadata(path)?.len()));
+    }
+
+    let tmp_dir = state_dir()?.join("tmp");
+    mkdir_private(&tmp_dir)?;
+    let snap = tmp_dir.join("sqlite-snapshot.db");
+    let result = (|| -> Result<Outcome> {
+        sqlite::snapshot(path, &snap)?;
+        let (sha, len) = sha256_file(&snap)?;
+        if let Some(e) = m.entries.get_mut(key) {
+            if e.sha256 == sha && e.size == len && e.encrypted == want_enc {
+                e.mtime_s = mtime_s;
+                e.mtime_ns = mtime_ns;
+                return Ok(Outcome::Unchanged);
+            }
+        }
+        let entry = if want_enc {
+            upload_encrypted(ctx, &snap, key)?
+        } else {
+            upload_plain(ctx, &snap, key, &sha, len)?
+        };
+        let entry = Entry { mtime_s, mtime_ns, ..entry };
+        println!("uploaded {} (sqlite snapshot, {})", path.display(), human(entry.size));
+        let n = entry.size;
+        m.entries.insert(key.to_vec(), entry);
+        Ok(Outcome::Uploaded(n))
+    })();
+    let _ = fs::remove_file(&snap);
+    result
 }
 
 fn upload_plain(ctx: &Ctx, path: &Path, key: &[u8], sha: &str, len: u64) -> Result<Entry> {
