@@ -125,6 +125,8 @@ impl S3 {
             if attempt > 0 {
                 sleep(Duration::from_secs(1 << attempt));
             }
+            // 1 回の試行は接続 30 秒 + 読み書き 120 秒で必ず終わるので、試行の開始は「進んでいる」とみなす
+            crate::watchdog::progress();
             match f() {
                 Ok(r) if (200..300).contains(&r.status) || (allow_404 && r.status == 404) => return Ok(r),
                 Ok(r) => {

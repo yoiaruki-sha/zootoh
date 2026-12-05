@@ -1,6 +1,7 @@
 //! 最小限の HTTPS/1.1 クライアント。1 リクエスト 1 接続 (Connection: close)。
 //! TLS は rustls、ルート証明書は Mozilla のもの (webpki-roots) を使う。
 
+use crate::watchdog::Progress;
 use rustls::pki_types::ServerName;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -68,7 +69,8 @@ pub fn send(
 
     let name = ServerName::try_from(host.to_string()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let conn = rustls::ClientConnection::new(tls_config(), name).map_err(io::Error::other)?;
-    let tls = rustls::StreamOwned::new(conn, tcp);
+    // ソケットの読み書きのたびに進捗を知らせる (送受信が続いている限り見張りに止められない)
+    let tls = Progress(rustls::StreamOwned::new(conn, tcp));
 
     let mut w = BufWriter::with_capacity(64 * 1024, tls);
     write!(w, "{method} {target} HTTP/1.1\r\n")?;

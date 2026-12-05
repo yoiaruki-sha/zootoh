@@ -71,6 +71,7 @@ impl<R: Read> HashReader<R> {
 impl<R: Read> Read for HashReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buf)?;
+        crate::watchdog::progress();
         self.hasher.update(&buf[..n]);
         self.count += n as u64;
         Ok(n)
@@ -97,6 +98,7 @@ impl<W: Write> HashWriter<W> {
 impl<W: Write> Write for HashWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let n = self.inner.write(buf)?;
+        crate::watchdog::progress();
         self.hasher.update(&buf[..n]);
         self.count += n as u64;
         Ok(n)

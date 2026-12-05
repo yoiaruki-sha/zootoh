@@ -4,21 +4,27 @@
 
 use crate::bail;
 use crate::util::{hex, unhex, Result};
-use std::io::Write;
-use std::process::{Command, Stdio};
+use crate::watchdog;
+use std::process::Command;
+use std::time::Duration;
 
 const SECURITY: &str = "/usr/bin/security";
 const SERVICE: &str = "zootoh";
 const ACCOUNT: &str = "master-key";
 /// `security` の「項目が見つからない」終了コード (errSecItemNotFound)。
 const NOT_FOUND: i32 = 44;
+/// キーチェーンがロックされていると解除ダイアログで待ち続けるので、制限を付ける
+const LIMIT: Duration = Duration::from_secs(30);
 
 pub fn load() -> Result<Option<[u8; 32]>> {
-    let out = Command::new(SECURITY)
-        .args(["find-generic-password", "-s", SERVICE, "-a", ACCOUNT, "-w"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()?;
+    let out = match watchdog::output(
+        Command::new(SECURITY).args(["find-generic-password", "-s", SERVICE, "-a", ACCOUNT, "-w"]),
+        None,
+        LIMIT,
+    ) {
+        Ok(o) => o,
+        Err(e) => bail!("cannot read key from keychain (locked and waiting for a password?): {e}"),
+    };
     if !out.status.success() {
         if out.status.code() == Some(NOT_FOUND) {
             return Ok(None);
@@ -36,22 +42,12 @@ pub fn load() -> Result<Option<[u8; 32]>> {
 }
 
 pub fn store(key: &[u8; 32], overwrite: bool) -> Result<()> {
-    let mut child = Command::new(SECURITY)
-        .arg("-i")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    {
-        let mut stdin = child.stdin.take().expect("piped stdin");
-        writeln!(
-            stdin,
-            "add-generic-password {} -s {SERVICE} -a {ACCOUNT} -l zootoh-master-key -w {}",
-            if overwrite { "-U" } else { "" },
-            hex(key)
-        )?;
-    }
-    let out = child.wait_with_output()?;
+    let line = format!(
+        "add-generic-password {} -s {SERVICE} -a {ACCOUNT} -l zootoh-master-key -w {}\n",
+        if overwrite { "-U" } else { "" },
+        hex(key)
+    );
+    let out = watchdog::output(Command::new(SECURITY).arg("-i"), Some(line.as_bytes()), LIMIT)?;
     // `security -i` は個々のコマンドの失敗を終了コードに出さないことがあるので、読み戻して確かめる
     match load()? {
         Some(k) if &k == key => Ok(()),

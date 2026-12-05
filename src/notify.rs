@@ -5,7 +5,11 @@ use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::time::Duration;
+
+/// date / osascript の制限
+const CMD_LIMIT: Duration = Duration::from_secs(15);
 
 /// これを超えたらローテーションする
 const LOG_MAX: u64 = 1024 * 1024;
@@ -14,10 +18,7 @@ const LOG_KEEP: u32 = 3;
 
 /// ローカル時刻 (例: `2026-12-05 14:00:03 +0900`)。std にはタイムゾーン変換が無いので /bin/date に任せる。
 pub fn local_time() -> String {
-    Command::new("/bin/date")
-        .arg("+%Y-%m-%d %H:%M:%S %z")
-        .stderr(Stdio::null())
-        .output()
+    crate::watchdog::output(Command::new("/bin/date").arg("+%Y-%m-%d %H:%M:%S %z"), None, CMD_LIMIT)
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -28,14 +29,14 @@ pub fn local_time() -> String {
 pub fn send(title: &str, message: &str) {
     // 文字列は AppleScript に埋め込まず argv で渡す (クォートを気にしなくてよい)
     let msg: String = message.chars().take(200).collect();
-    let r = Command::new("/usr/bin/osascript")
-        .args(["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run"])
-        .arg(title)
-        .arg(msg)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output();
+    let r = crate::watchdog::output(
+        Command::new("/usr/bin/osascript")
+            .args(["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run"])
+            .arg(title)
+            .arg(msg),
+        None,
+        CMD_LIMIT,
+    );
     match r {
         Ok(o) if o.status.success() => {}
         Ok(o) => eprintln!("warning: notification failed: {}", String::from_utf8_lossy(&o.stderr).trim()),

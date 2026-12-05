@@ -12,6 +12,7 @@ mod s3;
 mod sigv4;
 mod sqlite;
 mod util;
+mod watchdog;
 
 use std::io::{self, Read};
 use std::path::PathBuf;
@@ -39,12 +40,27 @@ zootoh — ローカルファイルを S3 にバックアップする
 /// 例: `zootoh 0.1.0 (c4a9e7c 2026-12-05)`。コミットしていない変更を含むビルドは `-dirty` が付く。
 const VERSION: &str = concat!("zootoh ", env!("CARGO_PKG_VERSION"), " (", env!("ZOOTOH_GIT_INFO"), ")");
 
+/// これだけの間まったく進まなければ固まったとみなして終了する
+const STALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let is_backup = args.first().map(String::as_str) == Some("backup");
     if is_backup {
         // launchd のログは追記されていくので、1 回分の区切りと時刻を残す
         println!("--- {} {VERSION} backup start", notify::local_time());
+        let notify = flag(&args, "--notify");
+        watchdog::start(STALL_LIMIT, move || {
+            eprintln!(
+                "error: no progress for {} minutes (network or a subprocess seems stuck); aborting",
+                STALL_LIMIT.as_secs() / 60
+            );
+            println!("--- {} backup end (exit 3, stalled)", notify::local_time());
+            if notify {
+                notify::send("zootoh", "バックアップが 10 分間進まないため中断しました。次回の実行でやり直します");
+            }
+            std::process::exit(3);
+        });
     }
     let (code, fatal) = match run(&args) {
         Ok(c) => (c, None),

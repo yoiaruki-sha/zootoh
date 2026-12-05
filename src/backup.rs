@@ -163,6 +163,7 @@ fn walk(path: &Path, excludes: &[String], roots: &HashSet<&Path>, out: &mut Vec<
             return;
         }
     };
+    crate::watchdog::progress();
     if meta.is_file() {
         out.push(path.to_path_buf());
     } else if meta.is_dir() {
@@ -236,6 +237,7 @@ pub fn run(ctx: &Ctx, dry_run: bool) -> Result<i32> {
     let mut seen = HashSet::new();
     let (mut uploaded, mut unchanged, mut bytes, mut since_checkpoint) = (0u64, 0u64, 0u64, 0u32);
     for (path, src) in &files {
+        crate::watchdog::progress();
         let key = path.as_os_str().as_bytes().to_vec();
         let r = if src.sqlite {
             process_sqlite(ctx, &mut m, path, &key, src, dry_run)

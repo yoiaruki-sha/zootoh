@@ -9,10 +9,13 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 const SQLITE3: &str = "/usr/bin/sqlite3";
 /// 他のプロセスが書き込みロックを持っているとき待つ時間 (ミリ秒)
 const BUSY_TIMEOUT_MS: u32 = 30_000;
+/// sqlite3 プロセス全体の制限 (ロック待ち + コピー)。超えたら止めてそのファイルだけエラーにする
+const SNAPSHOT_LIMIT: Duration = Duration::from_secs(10 * 60);
 
 /// 変更検出用: DB 本体と -wal のうち新しい方の mtime。
 /// WAL モードでは更新が -wal にだけ入って本体の mtime が変わらないことがあるため両方見る。
@@ -39,16 +42,19 @@ pub fn snapshot(db: &Path, out: &Path) -> Result<()> {
         Err(e) => return Err(e.into()),
     }
     // db は絶対パスなので `-` 始まりのオプションと取り違えられることはない
-    let output = Command::new(SQLITE3)
-        .arg("-bail")
+    let mut cmd = Command::new(SQLITE3);
+    cmd.arg("-bail")
         .arg("-cmd")
         .arg(format!(".timeout {BUSY_TIMEOUT_MS}"))
         .arg(db)
-        .arg(format!(".backup \"{}\"", out.display()))
-        .output();
+        .arg(format!(".backup \"{}\"", out.display()));
+    let output = crate::watchdog::output(&mut cmd, None, SNAPSHOT_LIMIT);
     let output = match output {
         Ok(o) => o,
-        Err(e) => bail!("cannot run {SQLITE3}: {e}"),
+        Err(e) => {
+            let _ = fs::remove_file(out);
+            bail!("cannot run {SQLITE3}: {e}")
+        }
     };
     // sqlite3 はエラーでも終了コード 0 を返すことがあるので stderr も見る
     let stderr = String::from_utf8_lossy(&output.stderr);
