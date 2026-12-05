@@ -2,7 +2,7 @@
 
 use crate::backup::Ctx;
 use crate::bail;
-use crate::crypto;
+use crate::{compress, crypto};
 use crate::localtime;
 use crate::manifest::{Entry, Manifest};
 use crate::s3::version_at;
@@ -84,9 +84,10 @@ pub fn list(ctx: &Ctx, include_gone: bool, at: Option<i64>) -> Result<i32> {
             continue;
         }
         println!(
-            "{:>10}  {}{}{}",
+            "{:>10}  {}{}{}{}",
             human(e.size),
-            if e.encrypted { "E " } else { "  " },
+            if e.encrypted { "E" } else { " " },
+            if e.compressed { "Z " } else { "  " },
             String::from_utf8_lossy(path),
             if e.gone { "  (missing locally)" } else { "" }
         );
@@ -169,6 +170,7 @@ fn restore_one(ctx: &Ctx, e: &Entry, target: &Path, as_of: Option<i64>) -> Resul
     fs::create_dir_all(parent)?;
     let dl = parent.join(".zootoh-download.part");
     let out = parent.join(".zootoh-restore.part");
+    let un = parent.join(".zootoh-uncompress.part");
 
     let result = (|| -> Result<()> {
         let got = ctx.s3.get_version(&e.object_key, version_id.as_deref(), || create_private(&dl).map(BufWriter::new))?;
@@ -189,6 +191,14 @@ fn restore_one(ctx: &Ctx, e: &Entry, target: &Path, as_of: Option<i64>) -> Resul
             fs::rename(&dl, &out)?;
             sha256_file(&out)?.0
         };
+        // 圧縮して送ったものは展開してからハッシュを確かめる
+        let sha = if e.compressed {
+            compress::gunzip_file(&out, &un)?;
+            fs::rename(&un, &out)?;
+            sha256_file(&out)?.0
+        } else {
+            sha
+        };
         if sha != e.sha256 {
             // 検証できない中身は置かない。暗号化ありなら改ざんは AEAD で弾かれているので、ここに来るのは
             // 破損か、マニフェストを送る前に中断したバックアップがオブジェクトだけ上書きした場合
@@ -208,6 +218,7 @@ fn restore_one(ctx: &Ctx, e: &Entry, target: &Path, as_of: Option<i64>) -> Resul
     })();
     let _ = fs::remove_file(&dl);
     let _ = fs::remove_file(&out);
+    let _ = fs::remove_file(&un);
     result
 }
 

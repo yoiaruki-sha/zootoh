@@ -3,6 +3,7 @@
 ローカルファイルを S3 にバックアップする個人用ツール (macOS)。
 
 - S3 の署名 (SigV4)・HTTP クライアント・設定・マニフェスト・ファイル走査は自前実装
+- 圧縮 (gzip)・SQLite のスナップショット・キーチェーン・通知は macOS 同梱のコマンドを使う
 - 外部クレートは暗号まわりだけ: `aes-gcm` / `aead` / `sha2` / `hmac` / `getrandom` (RustCrypto)、TLS に `rustls` (aws-lc-rs、ポスト量子鍵交換を優先) と `webpki-roots`
 - バックアップ対象はファイル・フォルダ単位で複数指定でき、対象ごとにクライアント側暗号化の有無・除外・SQLite スナップショットを選べる
 - 暗号化は 2 種類を選べる / 併用できる
@@ -29,6 +30,15 @@ AWS 認証情報は環境変数 (`AWS_ACCESS_KEY_ID` など) か `~/.aws/credent
 launchd から動かすときは環境変数が無いので `~/.aws/credentials` を使います。
 
 ### 失敗に気づくために
+
+- `zootoh status` で最後の成功・最後の実行 (終了コード)・launchd に登録されているかが見られる
+- launchd の登録が外れたり Mac が長く止まっていたりすると zootoh 自体が動かないので、通知では気づけない。
+  シェルの起動時に `zootoh status --check` を呼ぶと、異常なとき (未登録、最後の成功が 24 時間以上前、直近の実行が失敗) だけ警告が出る:
+
+  ```sh
+  # ~/.zshrc
+  command -v zootoh >/dev/null && zootoh status --check
+  ```
 
 - launchd からは `zootoh backup --notify` で動く。エラーがあった回は macOS の通知を出す (初回は通知の許可を求められることがある)
 - ログには 1 回ごとに開始・終了の時刻と終了コードが残る (0: 成功、1: 一部のファイルでエラー、2: 全体が失敗、3: 固まったので中断)
@@ -69,11 +79,21 @@ sqlite = true
 ```
 
 - 行末コメントは書けない (`#` は行頭のみ)
-- 見出しの中で書けるのは `client_encryption`・`exclude`・`sqlite` だけ (`bucket` などを見出しの後に書くとエラー)
+- 見出しの中で書けるのは `client_encryption`・`exclude`・`sqlite`・`compress` だけ (`bucket` などを見出しの後に書くとエラー)
 - `client_encryption` は全体か見出しのどちらかで必ず明示する (どちらにも無ければエラー)
 - 対象が入れ子になっているとき (フォルダの中のファイルを別設定にしたいなど)、内側の対象は外側を走査するときに飛ばされ、内側の設定が使われる
 - 暗号化する対象が 1 つでもあれば、マニフェスト (パス一覧) は暗号化される。全対象が `client_encryption = false` のときだけ平文
 - `client_encryption = false` のファイルは `files/<絶対パス>` に置かれるので、パスは S3 上で見える
+
+### 圧縮 (`compress = true`)
+
+送る前に macOS 同梱の `/usr/bin/gzip` で圧縮します (SQLite のファイルならおおむね 1/4。バージョニングで溜まる古い版も小さくなる)。
+全体に書けば既定値、見出しに書けばその対象だけ。省略時は圧縮しない。
+
+- 暗号化と併用すると、圧縮してから暗号化する
+- マニフェストには圧縮前のサイズとハッシュを記録し、復元時は展開してから確かめる
+- `client_encryption = false` の圧縮したファイルは `files/<絶対パス>.gz` に置かれる。圧縮の有無を切り替えると次回に送り直し、前の形式のオブジェクトは残る
+- `zootoh list` では圧縮したファイルに `Z` が付く。`zootoh versions <パス>` は今の置き場所の版だけを出す (切り替える前の版も `--at` での復元には使われる)
 
 ### SQLite データベース (`sqlite = true`)
 
@@ -126,6 +146,7 @@ sqlite = true
 | `zootoh list [--all]` | S3 上のマニフェストにあるファイル一覧 |
 | `zootoh restore <dir> [--only <prefix>] [--all] [--overwrite]` | `<dir>/Users/...` のように元の絶対パス構造で復元。中身がマニフェストのハッシュと合わないファイルは置かずにエラーにする |
 | `zootoh list --at <時刻>` / `restore <dir> --at <時刻>` | その時刻の時点のバックアップを一覧・復元 (下記) |
+| `zootoh status [--check]` | 最後の成功・最後の実行・launchd の登録状況 (`--check` は異常なときだけ警告して終了コード 1) |
 | `zootoh versions [<パス>]` | バックアップの時点の一覧。パスを付けるとそのファイルの版 (時刻・サイズ) の一覧 |
 | `zootoh key export` / `key import [--force]` | 鍵の書き出し・取り込み |
 | `zootoh launchd <秒>` | LaunchAgent plist を `~/Library/LaunchAgents/local.zootoh.backup.plist` に書く (`backup --notify` で起動) |
@@ -151,10 +172,10 @@ zootoh restore ~/restored --at "2026-12-04 18:00" --only /Users/me/.local/share/
 ```
 <prefix>/manifest              パス → オブジェクトの対応表 (client_encryption 時は暗号化)
 <prefix>/objects/<64桁hex>     client_encryption = true のファイル (名前は HMAC-SHA256(パス))
-<prefix>/files/<絶対パス>       client_encryption = false のファイル
+<prefix>/files/<絶対パス>       client_encryption = false のファイル (compress = true なら末尾に .gz)
 ```
 
-ローカルの状態は `~/Library/Application Support/zootoh/` (マニフェストのコピーとロックファイル)。
+ローカルの状態は `~/Library/Application Support/zootoh/` (マニフェストのコピー、ロックファイル、最後の実行の記録 `status`)。
 
 ## 暗号化オブジェクトの形式
 

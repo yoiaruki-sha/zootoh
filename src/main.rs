@@ -1,4 +1,5 @@
 mod backup;
+mod compress;
 mod config;
 mod creds;
 mod crypto;
@@ -12,6 +13,7 @@ mod restore;
 mod s3;
 mod sigv4;
 mod sqlite;
+mod status;
 mod util;
 mod watchdog;
 
@@ -33,6 +35,8 @@ zootoh — ローカルファイルを S3 にバックアップする
   zootoh versions [<path>]          バックアップの時点の一覧 (<path> ならそのファイルの版の一覧)
                                     --at <time>: その時点のバックアップを使う (例: --at \"2026-12-04 18:00\"、
                                     この Mac の地方時。S3 バケットのバージョニングが必要)
+  zootoh status [--check]           最後の成功・最後の実行・launchd の登録状況
+                                    (--check: 異常なときだけ警告して終了コード 1。シェルの起動時用)
   zootoh key export                 暗号化鍵を hex で標準出力に出す (別の安全な場所に保管用)
   zootoh key import [--force]       標準入力の hex 鍵をキーチェーンに入れる
   zootoh launchd <seconds>          定期実行用の LaunchAgent を書き出す
@@ -50,6 +54,8 @@ const STALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(10 * 60)
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let is_backup = args.first().map(String::as_str) == Some("backup");
+    // 試し実行は「バックアップした」記録に数えない
+    let record = is_backup && !flag(&args, "--dry-run");
     if is_backup {
         // launchd のログは追記されていくので、1 回分の区切りと時刻を残す
         println!("--- {} {VERSION} backup start", localtime::now_string());
@@ -60,6 +66,9 @@ fn main() {
                 STALL_LIMIT.as_secs() / 60
             );
             println!("--- {} backup end (exit 3, stalled)", localtime::now_string());
+            if record {
+                status::record(3, Some("no progress for 10 minutes; aborted"));
+            }
             if notify {
                 notify::send("zootoh", "バックアップが 10 分間進まないため中断しました。次回の実行でやり直します");
             }
@@ -75,6 +84,9 @@ fn main() {
     };
     if is_backup {
         println!("--- {} backup end (exit {code})", localtime::now_string());
+        if record {
+            status::record(code, fatal.as_deref());
+        }
         if code != 0 && flag(&args, "--notify") {
             let msg = match fatal {
                 Some(e) => format!("バックアップできませんでした: {e}"),
@@ -117,6 +129,7 @@ fn run(args: &[String]) -> Result<i32> {
             let at = at_option(rest)?;
             restore::list(&backup::Ctx::new(config::load()?, backup::KeyNeed::Optional)?, flag(rest, "--all"), at)
         }
+        Some("status") => status::show(flag(rest, "--check")),
         Some("versions") => {
             let path = rest.first().filter(|p| !p.starts_with("--")).map(String::as_str);
             restore::versions(&backup::Ctx::new(config::load()?, backup::KeyNeed::Optional)?, path)

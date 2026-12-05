@@ -6,7 +6,7 @@ use crate::crypto::{self, Keys};
 use crate::manifest::{Entry, Manifest};
 use crate::s3::{S3, MAX_PUT};
 use crate::util::*;
-use crate::{creds, keychain, sqlite};
+use crate::{compress, creds, keychain, sqlite};
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufReader, BufWriter, Read};
@@ -295,10 +295,15 @@ pub fn run(ctx: &Ctx, dry_run: bool) -> Result<i32> {
 fn process(ctx: &Ctx, m: &mut Manifest, path: &Path, key: &[u8], src: &Source, dry_run: bool) -> Result<Outcome> {
     let meta = fs::symlink_metadata(path)?;
     let (size, mtime_s, mtime_ns) = (meta.len(), meta.mtime(), meta.mtime_nsec());
-    let want_enc = src.client_encryption;
+    let (want_enc, want_comp) = (src.client_encryption, src.compress);
 
     if let Some(e) = m.entries.get(key) {
-        if e.size == size && e.mtime_s == mtime_s && e.mtime_ns == mtime_ns && e.encrypted == want_enc {
+        if e.size == size
+            && e.mtime_s == mtime_s
+            && e.mtime_ns == mtime_ns
+            && e.encrypted == want_enc
+            && e.compressed == want_comp
+        {
             return Ok(Outcome::Unchanged);
         }
     }
@@ -310,20 +315,16 @@ fn process(ctx: &Ctx, m: &mut Manifest, path: &Path, key: &[u8], src: &Source, d
     // mtime だけ変わって中身が同じなら送らない
     let (sha, len) = sha256_file(path)?;
     if let Some(e) = m.entries.get_mut(key) {
-        if e.sha256 == sha && e.size == len && e.encrypted == want_enc {
+        if e.sha256 == sha && e.size == len && e.encrypted == want_enc && e.compressed == want_comp {
             e.mtime_s = mtime_s;
             e.mtime_ns = mtime_ns;
             return Ok(Outcome::Unchanged);
         }
     }
 
-    let entry = if want_enc {
-        upload_encrypted(ctx, path, key)?
-    } else {
-        upload_plain(ctx, path, key, &sha, len)?
-    };
+    let (entry, stored) = upload(ctx, path, key, want_enc, want_comp, (&sha, len))?;
     let entry = Entry { mtime_s, mtime_ns, ..entry };
-    println!("uploaded {} ({})", path.display(), human(entry.size));
+    println!("uploaded {} ({})", path.display(), sent(&entry, stored));
     let n = entry.size;
     m.entries.insert(key.to_vec(), entry);
     Ok(Outcome::Uploaded(n))
@@ -332,9 +333,9 @@ fn process(ctx: &Ctx, m: &mut Manifest, path: &Path, key: &[u8], src: &Source, d
 /// SQLite: スナップショットを取ってから送る。変更検出は DB 本体と -wal の mtime で行う。
 fn process_sqlite(ctx: &Ctx, m: &mut Manifest, path: &Path, key: &[u8], src: &Source, dry_run: bool) -> Result<Outcome> {
     let (mtime_s, mtime_ns) = sqlite::stamp(path)?;
-    let want_enc = src.client_encryption;
+    let (want_enc, want_comp) = (src.client_encryption, src.compress);
     if let Some(e) = m.entries.get(key) {
-        if e.mtime_s == mtime_s && e.mtime_ns == mtime_ns && e.encrypted == want_enc {
+        if e.mtime_s == mtime_s && e.mtime_ns == mtime_ns && e.encrypted == want_enc && e.compressed == want_comp {
             return Ok(Outcome::Unchanged);
         }
     }
@@ -350,19 +351,15 @@ fn process_sqlite(ctx: &Ctx, m: &mut Manifest, path: &Path, key: &[u8], src: &So
         sqlite::snapshot(path, &snap)?;
         let (sha, len) = sha256_file(&snap)?;
         if let Some(e) = m.entries.get_mut(key) {
-            if e.sha256 == sha && e.size == len && e.encrypted == want_enc {
+            if e.sha256 == sha && e.size == len && e.encrypted == want_enc && e.compressed == want_comp {
                 e.mtime_s = mtime_s;
                 e.mtime_ns = mtime_ns;
                 return Ok(Outcome::Unchanged);
             }
         }
-        let entry = if want_enc {
-            upload_encrypted(ctx, &snap, key)?
-        } else {
-            upload_plain(ctx, &snap, key, &sha, len)?
-        };
+        let (entry, stored) = upload(ctx, &snap, key, want_enc, want_comp, (&sha, len))?;
         let entry = Entry { mtime_s, mtime_ns, ..entry };
-        println!("uploaded {} (sqlite snapshot, {})", path.display(), human(entry.size));
+        println!("uploaded {} (sqlite snapshot, {})", path.display(), sent(&entry, stored));
         let n = entry.size;
         m.entries.insert(key.to_vec(), entry);
         Ok(Outcome::Uploaded(n))
@@ -371,10 +368,50 @@ fn process_sqlite(ctx: &Ctx, m: &mut Manifest, path: &Path, key: &[u8], src: &So
     result
 }
 
-fn upload_plain(ctx: &Ctx, path: &Path, key: &[u8], sha: &str, len: u64) -> Result<Entry> {
+/// 送った量の表示 (圧縮したなら圧縮後も)。
+fn sent(e: &Entry, stored: Option<u64>) -> String {
+    match stored {
+        Some(n) => format!("{}, {} compressed", human(e.size), human(n)),
+        None => human(e.size),
+    }
+}
+
+/// 1 ファイルを送る: 必要なら gzip し、必要なら暗号化して PUT する。
+/// `plain` は呼び出し側で計った (ハッシュ, サイズ)。圧縮するときは gzip に流した中身から計り直す。
+/// 圧縮したときは圧縮後のサイズも返す (表示用)。
+fn upload(ctx: &Ctx, path: &Path, key: &[u8], enc: bool, comp: bool, plain: (&str, u64)) -> Result<(Entry, Option<u64>)> {
+    if !comp {
+        let e = if enc { upload_encrypted(ctx, path, key)? } else { upload_plain(ctx, path, key, plain.0, plain.1, false)? };
+        return Ok((e, None));
+    }
+    let tmp_dir = state_dir()?.join("tmp");
+    mkdir_private(&tmp_dir)?;
+    let gz = tmp_dir.join("compress.gz");
+    let result = (|| -> Result<(Entry, Option<u64>)> {
+        let (sha, len) = compress::gzip_file(path, &gz)?;
+        let stored = fs::metadata(&gz)?.len();
+        let mut e = if enc {
+            upload_encrypted(ctx, &gz, key)?
+        } else {
+            let (gz_sha, gz_len) = sha256_file(&gz)?;
+            upload_plain(ctx, &gz, key, &gz_sha, gz_len, true)?
+        };
+        // マニフェストには圧縮前の中身を記録する (復元後の検証に使う)
+        e.sha256 = sha;
+        e.size = len;
+        e.compressed = true;
+        Ok((e, Some(stored)))
+    })();
+    let _ = fs::remove_file(&gz);
+    result
+}
+
+fn upload_plain(ctx: &Ctx, path: &Path, key: &[u8], sha: &str, len: u64, gz: bool) -> Result<Entry> {
+    // 圧縮したものは名前で分かるように .gz を付ける (圧縮の有無を切り替えると別のオブジェクトになる)
+    let ext = if gz { ".gz" } else { "" };
     let object_key = match std::str::from_utf8(key) {
-        Ok(s) => ctx.key(&format!("files{s}")),
-        Err(_) => ctx.key(&format!("files-hex/{}", hex(key))),
+        Ok(s) => ctx.key(&format!("files{s}{ext}")),
+        Err(_) => ctx.key(&format!("files-hex/{}{ext}", hex(key))),
     };
     // 送信中にファイルが変わると S3 側で x-amz-content-sha256 が合わず拒否される (次回再送)
     let p = path.to_path_buf();
@@ -386,6 +423,7 @@ fn upload_plain(ctx: &Ctx, path: &Path, key: &[u8], sha: &str, len: u64) -> Resu
         sha256: sha.to_string(),
         object_key,
         encrypted: false,
+        compressed: false,
         gone: false,
     })
 }
@@ -416,6 +454,7 @@ fn upload_encrypted(ctx: &Ctx, path: &Path, key: &[u8]) -> Result<Entry> {
             sha256: plain_sha,
             object_key: object_key.clone(),
             encrypted: true,
+            compressed: false,
             gone: false,
         })
     })();

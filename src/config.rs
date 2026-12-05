@@ -20,6 +20,8 @@ pub struct Source {
     pub excludes: Vec<String>,
     /// SQLite データベースとして一貫したスナップショットを取ってから送る (ファイルのみ)
     pub sqlite: bool,
+    /// gzip してから送る
+    pub compress: bool,
 }
 
 pub struct Config {
@@ -73,7 +75,10 @@ aws_profile = default
 # 既定値のままでよければ 1 行で書ける
 source = /Users/me/Documents/secret
 
-# 対象ごとに設定を変えるときは見出しを使う。書ける key: client_encryption, exclude, sqlite
+# 圧縮 (gzip) の既定値。対象ごとに上書きできる (省略で false)
+# compress = false
+
+# 対象ごとに設定を変えるときは見出しを使う。書ける key: client_encryption, exclude, sqlite, compress
 # [/Users/me/Projects/notes]
 # client_encryption = false
 # exclude = node_modules
@@ -81,6 +86,7 @@ source = /Users/me/Documents/secret
 # SQLite データベースは sqlite = true にすると、書き込み中でも壊れないスナップショットを送る
 # [/Users/me/.local/share/mytool/data.db]
 # sqlite = true
+# compress = true
 # client_encryption = false
 ";
 
@@ -107,6 +113,7 @@ struct RawSource {
     client_encryption: Option<bool>,
     excludes: Vec<String>,
     sqlite: Option<bool>,
+    compress: Option<bool>,
 }
 
 fn parse_bool(k: &str, v: &str, line: usize) -> Result<bool> {
@@ -120,7 +127,7 @@ fn parse_bool(k: &str, v: &str, line: usize) -> Result<bool> {
 fn parse(text: &str) -> Result<Config> {
     let (mut bucket, mut region, mut prefix) = (None, None, String::new());
     let (mut raw_sources, mut excludes): (Vec<RawSource>, Vec<String>) = (Vec::new(), Vec::new());
-    let mut client_encryption = None;
+    let (mut client_encryption, mut compress) = (None, None);
     let (mut sse, mut kms_key_id, mut storage_class) = (None, None, None);
     let mut aws_profile = "default".to_string();
     // いま [見出し] の中なら、その対象の添字
@@ -142,6 +149,7 @@ fn parse(text: &str) -> Result<Config> {
                 client_encryption: None,
                 excludes: Vec::new(),
                 sqlite: None,
+                compress: None,
             });
             section = Some(raw_sources.len() - 1);
             continue;
@@ -156,8 +164,9 @@ fn parse(text: &str) -> Result<Config> {
                 "client_encryption" => s.client_encryption = Some(parse_bool(k, &v, ln)?),
                 "exclude" => s.excludes.push(v),
                 "sqlite" => s.sqlite = Some(parse_bool(k, &v, ln)?),
+                "compress" => s.compress = Some(parse_bool(k, &v, ln)?),
                 _ => bail!(
-                    "config line {ln}: `{k}` cannot be set per source (allowed: client_encryption, exclude, sqlite); \
+                    "config line {ln}: `{k}` cannot be set per source (allowed: client_encryption, exclude, sqlite, compress); \
                      global settings must come before the first [section]"
                 ),
             }
@@ -173,7 +182,9 @@ fn parse(text: &str) -> Result<Config> {
                 client_encryption: None,
                 excludes: Vec::new(),
                 sqlite: None,
+                compress: None,
             }),
+            "compress" => compress = Some(parse_bool(k, &v, ln)?),
             "exclude" => excludes.push(v),
             "client_encryption" => client_encryption = Some(parse_bool(k, &v, ln)?),
             "sse" => sse = Some(v),
@@ -234,7 +245,8 @@ fn parse(text: &str) -> Result<Config> {
         }
         let mut ex = excludes.clone();
         ex.extend(r.excludes);
-        sources.push(Source { path, unavailable, client_encryption: enc, excludes: ex, sqlite });
+        let compress = r.compress.or(compress).unwrap_or(false);
+        sources.push(Source { path, unavailable, client_encryption: enc, excludes: ex, sqlite, compress });
     }
 
     Ok(Config {
@@ -281,11 +293,13 @@ mod tests {
         let text = format!(
             "bucket = b\nregion = r\nexclude = .DS_Store\nclient_encryption = true\n\
              [{}]\nclient_encryption = false\nexclude = *.log\n\
-             [{}]\nsqlite = true\n",
+             [{}]\nsqlite = true\ncompress = true\n",
             notes.display(),
             db.display()
         );
         let c = parse(&text).unwrap();
+        assert!(!c.sources[0].compress);
+        assert!(c.sources[1].compress);
         assert_eq!(c.sources.len(), 2);
         assert_eq!(c.sources[0].path, notes);
         assert!(!c.sources[0].client_encryption);
