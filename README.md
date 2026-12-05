@@ -94,6 +94,7 @@ sqlite = true
 ### IAM ポリシー (最小権限の例)
 
 `ListBucket` は、存在しないオブジェクトに対して 403 ではなく 404 を返させるために必要です (初回のマニフェスト取得で使う)。
+`ListBucketVersions` と `GetObjectVersion` は過去の版の復元 (`--at`・`versions`) だけで使います。
 
 ```json
 {
@@ -101,12 +102,12 @@ sqlite = true
   "Statement": [
     {
       "Effect": "Allow",
-      "Action": ["s3:PutObject", "s3:GetObject"],
+      "Action": ["s3:PutObject", "s3:GetObject", "s3:GetObjectVersion"],
       "Resource": "arn:aws:s3:::my-backup-bucket/zootoh/my-mac/*"
     },
     {
       "Effect": "Allow",
-      "Action": "s3:ListBucket",
+      "Action": ["s3:ListBucket", "s3:ListBucketVersions"],
       "Resource": "arn:aws:s3:::my-backup-bucket",
       "Condition": { "StringLike": { "s3:prefix": "zootoh/my-mac/*" } }
     }
@@ -123,9 +124,26 @@ sqlite = true
 | `zootoh backup [--dry-run] [--notify]` | 変更されたファイルだけアップロード (サイズ・mtime で判定し、中身のハッシュが同じなら送らない)。何も変わっていなければ S3 へのリクエストは 0 回 |
 | `zootoh list [--all]` | S3 上のマニフェストにあるファイル一覧 |
 | `zootoh restore <dir> [--only <prefix>] [--all] [--overwrite]` | `<dir>/Users/...` のように元の絶対パス構造で復元。中身がマニフェストのハッシュと合わないファイルは置かずにエラーにする |
+| `zootoh list --at <時刻>` / `restore <dir> --at <時刻>` | その時刻の時点のバックアップを一覧・復元 (下記) |
+| `zootoh versions [<パス>]` | バックアップの時点の一覧。パスを付けるとそのファイルの版 (時刻・サイズ) の一覧 |
 | `zootoh key export` / `key import [--force]` | 鍵の書き出し・取り込み |
 | `zootoh launchd <秒>` | LaunchAgent plist を `~/Library/LaunchAgents/local.zootoh.backup.plist` に書く (`backup --notify` で起動) |
 | `zootoh --version` | バージョンとビルド元のコミット (例: `zootoh 0.1.0 (c4a9e7c 2026-12-05)`、未コミットの変更を含むビルドは `-dirty`) |
+
+## 過去の版の復元
+
+バケットのバージョニングが有効なら、上書きされた前の版から戻せます (IAM に `s3:ListBucketVersions` と `s3:GetObjectVersion` が必要)。
+
+```sh
+zootoh versions                                   # 何かが変わったバックアップの時刻の一覧
+zootoh versions /Users/me/.local/share/mytool/data.db   # そのファイルが送られた時刻の一覧
+zootoh list --at "2026-12-04 18:00"               # その時点のファイル一覧
+zootoh restore ~/restored --at "2026-12-04 18:00" --only /Users/me/.local/share/mytool/data.db
+```
+
+- 時刻はこの Mac の地方時で `YYYY-MM-DD HH:MM[:SS]`
+- その時刻以前で一番新しいマニフェストの版を使い、各ファイルはそのマニフェストより前で一番新しい版を取る。中身はマニフェストのハッシュで確かめる
+- `--at` を付けなければ今までどおり最新を使う (この権限も不要)
 
 ## S3 上の配置
 

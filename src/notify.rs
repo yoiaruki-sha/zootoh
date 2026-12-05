@@ -1,4 +1,4 @@
-//! 無人実行 (launchd) 向け: ログに残す時刻、失敗時の macOS 通知、ログのローテーション。
+//! 無人実行 (launchd) 向け: 失敗時の macOS 通知、ログのローテーション。
 
 use std::fs;
 use std::io;
@@ -8,22 +8,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-/// date / osascript の制限
+/// osascript の制限
 const CMD_LIMIT: Duration = Duration::from_secs(15);
 
 /// これを超えたらローテーションする
 const LOG_MAX: u64 = 1024 * 1024;
 /// 残す古いログの数 (zootoh.log.1 〜 .3)
 const LOG_KEEP: u32 = 3;
-
-/// ローカル時刻 (例: `2026-12-05 14:00:03 +0900`)。std にはタイムゾーン変換が無いので /bin/date に任せる。
-pub fn local_time() -> String {
-    crate::watchdog::output(Command::new("/bin/date").arg("+%Y-%m-%d %H:%M:%S %z"), None, CMD_LIMIT)
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_else(|| crate::util::amz_datetime(std::time::SystemTime::now()))
-}
 
 /// 通知センターに出す。失敗してもバックアップ自体の結果は変えない (ログに一言残すだけ)。
 pub fn send(title: &str, message: &str) {

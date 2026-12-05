@@ -5,6 +5,7 @@ mod crypto;
 mod http;
 mod keychain;
 mod launchd;
+mod localtime;
 mod manifest;
 mod notify;
 mod restore;
@@ -26,9 +27,12 @@ zootoh — ローカルファイルを S3 にバックアップする
   zootoh backup [--dry-run] [--notify]
                                     変更されたファイルをアップロードする
                                     (--notify: 失敗したら macOS の通知を出す。launchd 用)
-  zootoh list [--all]               バックアップ済みファイルの一覧 (--all で消えたものも)
-  zootoh restore <dir> [--only <path-prefix>] [--all] [--overwrite]
+  zootoh list [--all] [--at <time>] バックアップ済みファイルの一覧 (--all で消えたものも)
+  zootoh restore <dir> [--only <path-prefix>] [--all] [--overwrite] [--at <time>]
                                     <dir> 配下に元の絶対パス構造で復元する
+  zootoh versions [<path>]          バックアップの時点の一覧 (<path> ならそのファイルの版の一覧)
+                                    --at <time>: その時点のバックアップを使う (例: --at \"2026-12-04 18:00\"、
+                                    この Mac の地方時。S3 バケットのバージョニングが必要)
   zootoh key export                 暗号化鍵を hex で標準出力に出す (別の安全な場所に保管用)
   zootoh key import [--force]       標準入力の hex 鍵をキーチェーンに入れる
   zootoh launchd <seconds>          定期実行用の LaunchAgent を書き出す
@@ -48,14 +52,14 @@ fn main() {
     let is_backup = args.first().map(String::as_str) == Some("backup");
     if is_backup {
         // launchd のログは追記されていくので、1 回分の区切りと時刻を残す
-        println!("--- {} {VERSION} backup start", notify::local_time());
+        println!("--- {} {VERSION} backup start", localtime::now_string());
         let notify = flag(&args, "--notify");
         watchdog::start(STALL_LIMIT, move || {
             eprintln!(
                 "error: no progress for {} minutes (network or a subprocess seems stuck); aborting",
                 STALL_LIMIT.as_secs() / 60
             );
-            println!("--- {} backup end (exit 3, stalled)", notify::local_time());
+            println!("--- {} backup end (exit 3, stalled)", localtime::now_string());
             if notify {
                 notify::send("zootoh", "バックアップが 10 分間進まないため中断しました。次回の実行でやり直します");
             }
@@ -70,7 +74,7 @@ fn main() {
         }
     };
     if is_backup {
-        println!("--- {} backup end (exit {code})", notify::local_time());
+        println!("--- {} backup end (exit {code})", localtime::now_string());
         if code != 0 && flag(&args, "--notify") {
             let msg = match fatal {
                 Some(e) => format!("バックアップできませんでした: {e}"),
@@ -89,6 +93,17 @@ fn flag(args: &[String], name: &str) -> bool {
     args.iter().any(|a| a == name)
 }
 
+/// `--at <time>` があれば UNIX 秒にする。
+fn at_option(args: &[String]) -> Result<Option<i64>> {
+    match args.iter().position(|a| a == "--at") {
+        None => Ok(None),
+        Some(i) => match args.get(i + 1) {
+            Some(t) => Ok(Some(localtime::parse(t)?)),
+            None => bail!("--at needs a time, e.g. --at \"2026-12-04 18:00\""),
+        },
+    }
+}
+
 fn run(args: &[String]) -> Result<i32> {
     let rest = args.get(1..).unwrap_or(&[]);
     match args.first().map(String::as_str) {
@@ -98,10 +113,17 @@ fn run(args: &[String]) -> Result<i32> {
             let need = if cfg.any_encrypted() { backup::KeyNeed::Required } else { backup::KeyNeed::NotUsed };
             backup::run(&backup::Ctx::new(cfg, need)?, flag(rest, "--dry-run"))
         }
-        Some("list") => restore::list(&backup::Ctx::new(config::load()?, backup::KeyNeed::Optional)?, flag(rest, "--all")),
+        Some("list") => {
+            let at = at_option(rest)?;
+            restore::list(&backup::Ctx::new(config::load()?, backup::KeyNeed::Optional)?, flag(rest, "--all"), at)
+        }
+        Some("versions") => {
+            let path = rest.first().filter(|p| !p.starts_with("--")).map(String::as_str);
+            restore::versions(&backup::Ctx::new(config::load()?, backup::KeyNeed::Optional)?, path)
+        }
         Some("restore") => {
             let Some(dest) = rest.first().filter(|d| !d.starts_with("--")) else {
-                bail!("usage: zootoh restore <dir> [--only <path-prefix>] [--all] [--overwrite]");
+                bail!("usage: zootoh restore <dir> [--only <path-prefix>] [--all] [--overwrite] [--at <time>]");
             };
             let only = rest.iter().position(|a| a == "--only").and_then(|i| rest.get(i + 1)).cloned();
             let opts = restore::Options {
@@ -109,6 +131,7 @@ fn run(args: &[String]) -> Result<i32> {
                 only,
                 include_gone: flag(rest, "--all"),
                 overwrite: flag(rest, "--overwrite"),
+                at: at_option(rest)?,
             };
             restore::run(&backup::Ctx::new(config::load()?, backup::KeyNeed::Optional)?, &opts)
         }

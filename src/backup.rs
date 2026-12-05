@@ -87,8 +87,13 @@ impl Ctx {
     }
 
     pub fn fetch_remote_manifest(&self) -> Result<Option<Manifest>> {
+        self.fetch_manifest_version(None)
+    }
+
+    /// `version_id` を指定すると、その版のマニフェストを取る。
+    pub fn fetch_manifest_version(&self, version_id: Option<&str>) -> Result<Option<Manifest>> {
         let mk = self.manifest_key();
-        let Some(data) = self.s3.get(&mk, || Ok(Vec::new()))? else { return Ok(None) };
+        let Some(data) = self.s3.get_version(&mk, version_id, || Ok(Vec::new()))? else { return Ok(None) };
         if data.starts_with(crypto::MAGIC) {
             let mut plain = Vec::new();
             crypto::decrypt_stream(&self.keys()?.content, mk.as_bytes(), &mut &data[..], data.len() as u64, &mut plain)?;

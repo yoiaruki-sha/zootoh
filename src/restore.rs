@@ -3,7 +3,9 @@
 use crate::backup::Ctx;
 use crate::bail;
 use crate::crypto;
+use crate::localtime;
 use crate::manifest::{Entry, Manifest};
+use crate::s3::version_at;
 use crate::util::*;
 use std::ffi::OsStr;
 use std::fs::{self, File, FileTimes};
@@ -19,17 +21,64 @@ pub struct Options {
     /// ローカルから消えたファイルも戻す
     pub include_gone: bool,
     pub overwrite: bool,
+    /// この時刻 (UNIX 秒) の時点のバックアップを戻す。None なら最新
+    pub at: Option<i64>,
 }
 
-fn remote_manifest(ctx: &Ctx) -> Result<Manifest> {
-    match ctx.fetch_remote_manifest()? {
-        Some(m) => Ok(m),
-        None => bail!("no manifest at s3://{}/{}", ctx.cfg.bucket, ctx.manifest_key()),
+/// どの時点のマニフェストを使っているか。
+struct Snapshot {
+    manifest: Manifest,
+    /// `--at` で選んだマニフェストの版の時刻。各ファイルはこれ以前で一番新しい版を使う
+    as_of: Option<i64>,
+}
+
+fn remote_manifest(ctx: &Ctx, at: Option<i64>) -> Result<Snapshot> {
+    let Some(at) = at else {
+        return match ctx.fetch_remote_manifest()? {
+            Some(manifest) => Ok(Snapshot { manifest, as_of: None }),
+            None => bail!("no manifest at s3://{}/{}", ctx.cfg.bucket, ctx.manifest_key()),
+        };
+    };
+    let versions = ctx.s3.list_versions(&ctx.manifest_key())?;
+    let off = localtime::offset_secs();
+    let Some(v) = version_at(&versions, at) else {
+        match versions.first() {
+            Some(first) => bail!("no backup at or before that time (oldest is {})", format_time(first.last_modified, off)),
+            None => bail!("no manifest versions at s3://{}/{}", ctx.cfg.bucket, ctx.manifest_key()),
+        }
+    };
+    eprintln!("using backup as of {}", format_time(v.last_modified, off));
+    match ctx.fetch_manifest_version(Some(&v.version_id))? {
+        Some(manifest) => Ok(Snapshot { manifest, as_of: Some(v.last_modified) }),
+        None => bail!("manifest version {} disappeared", v.version_id),
     }
 }
 
-pub fn list(ctx: &Ctx, include_gone: bool) -> Result<i32> {
-    let m = remote_manifest(ctx)?;
+/// `zootoh versions`: マニフェストの版 (= 何かが変わったバックアップの時点) か、1 ファイルの版の一覧。
+pub fn versions(ctx: &Ctx, path: Option<&str>) -> Result<i32> {
+    let off = localtime::offset_secs();
+    let key = match path {
+        None => ctx.manifest_key(),
+        Some(p) => {
+            let m = remote_manifest(ctx, None)?.manifest;
+            match m.entries.get(p.as_bytes()) {
+                Some(e) => e.object_key.clone(),
+                None => bail!("{p} is not in the backup (see `zootoh list --all` for exact paths)"),
+            }
+        }
+    };
+    for v in ctx.s3.list_versions(&key)? {
+        if path.is_some() {
+            println!("{}  {:>10}{}", format_time(v.last_modified, off), human(v.size), if v.is_latest { "  (latest)" } else { "" });
+        } else {
+            println!("{}{}", format_time(v.last_modified, off), if v.is_latest { "  (latest)" } else { "" });
+        }
+    }
+    Ok(0)
+}
+
+pub fn list(ctx: &Ctx, include_gone: bool, at: Option<i64>) -> Result<i32> {
+    let m = remote_manifest(ctx, at)?.manifest;
     for (path, e) in &m.entries {
         if e.gone && !include_gone {
             continue;
@@ -63,7 +112,8 @@ fn target_path(dest: &Path, raw: &[u8]) -> Result<PathBuf> {
 }
 
 pub fn run(ctx: &Ctx, opts: &Options) -> Result<i32> {
-    let m = remote_manifest(ctx)?;
+    let snap = remote_manifest(ctx, opts.at)?;
+    let m = &snap.manifest;
     fs::create_dir_all(&opts.dest)?;
     let dest = fs::canonicalize(&opts.dest)?;
     let (mut restored, mut skipped, mut errors) = (0u64, 0u64, 0u64);
@@ -90,7 +140,7 @@ pub fn run(ctx: &Ctx, opts: &Options) -> Result<i32> {
             skipped += 1;
             continue;
         }
-        match restore_one(ctx, e, &target) {
+        match restore_one(ctx, e, &target, snap.as_of) {
             Ok(()) => {
                 println!("restored {shown}");
                 restored += 1;
@@ -105,14 +155,23 @@ pub fn run(ctx: &Ctx, opts: &Options) -> Result<i32> {
     Ok(if errors > 0 { 1 } else { 0 })
 }
 
-fn restore_one(ctx: &Ctx, e: &Entry, target: &Path) -> Result<()> {
+fn restore_one(ctx: &Ctx, e: &Entry, target: &Path, as_of: Option<i64>) -> Result<()> {
+    // 時点指定なら、マニフェストの版より前で一番新しいオブジェクトの版を使う
+    // (バックアップはオブジェクトを送ってからマニフェストを送るので、対応する版はマニフェスト以前にある)
+    let version_id = match as_of {
+        None => None,
+        Some(t) => match version_at(&ctx.s3.list_versions(&e.object_key)?, t) {
+            Some(v) => Some(v.version_id.clone()),
+            None => bail!("no version of {} at or before the manifest", e.object_key),
+        },
+    };
     let parent = target.parent().ok_or("no parent directory")?;
     fs::create_dir_all(parent)?;
     let dl = parent.join(".zootoh-download.part");
     let out = parent.join(".zootoh-restore.part");
 
     let result = (|| -> Result<()> {
-        let got = ctx.s3.get(&e.object_key, || create_private(&dl).map(BufWriter::new))?;
+        let got = ctx.s3.get_version(&e.object_key, version_id.as_deref(), || create_private(&dl).map(BufWriter::new))?;
         let Some(w) = got else { bail!("object {} not found in S3", e.object_key) };
         w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
 

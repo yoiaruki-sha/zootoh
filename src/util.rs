@@ -122,6 +122,39 @@ pub fn amz_datetime(now: SystemTime) -> String {
     format!("{y:04}{m:02}{d:02}T{:02}{:02}{:02}Z", rem / 3600, rem / 60 % 60, rem % 60)
 }
 
+/// (年, 月, 日) を 1970-01-01 からの日数にする (civil_from_days の逆)。
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = m as i64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// S3 の `2026-12-05T03:15:22.000Z` 形式を UNIX 秒にする (小数部は切り捨て)。
+pub fn parse_s3_time(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' || !s.ends_with('Z') {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    let (y, mo, d, h, mi, se) = (n(0..4)?, n(5..7)?, n(8..10)?, n(11..13)?, n(14..16)?, n(17..19)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || se > 60 {
+        return None;
+    }
+    Some(days_from_civil(y, mo as u32, d as u32) * 86400 + h * 3600 + mi * 60 + se)
+}
+
+/// UNIX 秒を、UTC からのずれ `offset` (秒) の地方時で `YYYY-MM-DD HH:MM:SS` にする。
+pub fn format_time(secs: i64, offset: i64) -> String {
+    let t = secs + offset;
+    let (y, m, d) = civil_from_days(t.div_euclid(86400));
+    let r = t.rem_euclid(86400);
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}", r / 3600, r / 60 % 60, r % 60)
+}
+
 /// 1970-01-01 からの日数を (年, 月, 日) に変換する (Howard Hinnant のアルゴリズム)。
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
@@ -209,6 +242,18 @@ pub fn human(n: u64) -> String {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn s3_times() {
+        assert_eq!(parse_s3_time("1970-01-01T00:00:00.000Z"), Some(0));
+        assert_eq!(parse_s3_time("2026-12-05T03:15:22.000Z"), Some(1_796_440_522));
+        assert_eq!(format_time(1_796_440_522, 9 * 3600), "2026-12-05 12:15:22");
+        assert_eq!(parse_s3_time("2000-02-29T12:00:00Z"), Some(951_825_600));
+        assert_eq!(parse_s3_time("nope"), None);
+        for t in [0i64, 951_825_600, 1_796_440_522, 4_102_444_800] {
+            assert_eq!(parse_s3_time(&format!("{}Z", format_time(t, 0).replace(' ', "T"))), Some(t));
+        }
+    }
 
     #[test]
     fn dates() {
