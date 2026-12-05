@@ -1,0 +1,131 @@
+mod backup;
+mod config;
+mod creds;
+mod crypto;
+mod http;
+mod keychain;
+mod launchd;
+mod manifest;
+mod restore;
+mod s3;
+mod sigv4;
+mod util;
+
+use std::io::{self, Read};
+use std::path::PathBuf;
+use util::{hex, unhex, write_private, Result};
+
+const USAGE: &str = "\
+zootoh — ローカルファイルを S3 にバックアップする
+
+使い方:
+  zootoh init                       設定ファイルのひな形と暗号化鍵 (キーチェーン) を作る
+  zootoh backup [--dry-run]         変更されたファイルをアップロードする
+  zootoh list [--all]               バックアップ済みファイルの一覧 (--all で消えたものも)
+  zootoh restore <dir> [--only <path-prefix>] [--all] [--overwrite]
+                                    <dir> 配下に元の絶対パス構造で復元する
+  zootoh key export                 暗号化鍵を hex で標準出力に出す (別の安全な場所に保管用)
+  zootoh key import [--force]       標準入力の hex 鍵をキーチェーンに入れる
+  zootoh launchd <seconds>          定期実行用の LaunchAgent を書き出す
+
+設定: ~/.config/zootoh/config (ZOOTOH_CONFIG で変更可)
+";
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let code = match run(&args) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            2
+        }
+    };
+    std::process::exit(code);
+}
+
+fn flag(args: &[String], name: &str) -> bool {
+    args.iter().any(|a| a == name)
+}
+
+fn run(args: &[String]) -> Result<i32> {
+    let rest = args.get(1..).unwrap_or(&[]);
+    match args.first().map(String::as_str) {
+        Some("init") => init(),
+        Some("backup") => {
+            let cfg = config::load()?;
+            let need = cfg.client_encryption;
+            backup::run(&backup::Ctx::new(cfg, need)?, flag(rest, "--dry-run"))
+        }
+        Some("list") => restore::list(&backup::Ctx::new(config::load()?, false)?, flag(rest, "--all")),
+        Some("restore") => {
+            let Some(dest) = rest.first().filter(|d| !d.starts_with("--")) else {
+                bail!("usage: zootoh restore <dir> [--only <path-prefix>] [--all] [--overwrite]");
+            };
+            let only = rest.iter().position(|a| a == "--only").and_then(|i| rest.get(i + 1)).cloned();
+            let opts = restore::Options {
+                dest: PathBuf::from(dest),
+                only,
+                include_gone: flag(rest, "--all"),
+                overwrite: flag(rest, "--overwrite"),
+            };
+            restore::run(&backup::Ctx::new(config::load()?, false)?, &opts)
+        }
+        Some("key") => match rest.first().map(String::as_str) {
+            Some("export") => {
+                let Some(k) = keychain::load()? else { bail!("no key in keychain") };
+                println!("{}", hex(&k));
+                Ok(0)
+            }
+            Some("import") => {
+                let mut s = String::new();
+                io::stdin().read_to_string(&mut s)?;
+                let Some(k) = unhex(s.trim()).and_then(|v| <[u8; 32]>::try_from(v).ok()) else {
+                    bail!("expected 64 hex characters on stdin");
+                };
+                if keychain::load()?.is_some() && !flag(rest, "--force") {
+                    bail!("a key already exists in the keychain; use --force to replace it");
+                }
+                keychain::store(&k, true)?;
+                println!("key stored in keychain");
+                Ok(0)
+            }
+            _ => bail!("usage: zootoh key export | zootoh key import [--force]"),
+        },
+        Some("launchd") => {
+            let Some(secs) = rest.first().and_then(|s| s.parse().ok()) else {
+                bail!("usage: zootoh launchd <seconds>");
+            };
+            launchd::write(secs)
+        }
+        Some("-h" | "--help" | "help") | None => {
+            print!("{USAGE}");
+            Ok(0)
+        }
+        Some(other) => bail!("unknown command `{other}`\n\n{USAGE}"),
+    }
+}
+
+fn init() -> Result<i32> {
+    let path = config::path()?;
+    if path.exists() {
+        println!("config already exists: {}", path.display());
+    } else {
+        if let Some(dir) = path.parent() {
+            util::mkdir_private(dir)?;
+        }
+        write_private(&path, config::TEMPLATE.as_bytes())?;
+        println!("wrote config template: {} (edit it before running backup)", path.display());
+    }
+
+    if keychain::load()?.is_some() {
+        println!("encryption key already in keychain");
+    } else {
+        let k = crypto::random_key()?;
+        keychain::store(&k, false)?;
+        println!("generated a new encryption key and stored it in the login keychain.");
+        println!();
+        println!("IMPORTANT: without this key, encrypted backups cannot be restored.");
+        println!("Save it somewhere safe and offline now:  zootoh key export");
+    }
+    Ok(0)
+}

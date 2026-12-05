@@ -1,0 +1,301 @@
+//! バックアップ本体と、backup / restore / list 共通の文脈。
+
+use crate::bail;
+use crate::config::Config;
+use crate::crypto::{self, Keys};
+use crate::manifest::{Entry, Manifest};
+use crate::s3::{S3, MAX_PUT};
+use crate::util::*;
+use crate::{creds, keychain};
+use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, BufReader, BufWriter, Read};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+/// 何件アップロードするごとにマニフェストを途中保存するか。
+const CHECKPOINT_EVERY: u32 = 100;
+
+pub struct Ctx {
+    pub cfg: Config,
+    pub s3: S3,
+    pub keys: Option<Keys>,
+}
+
+impl Ctx {
+    /// `require_keys` のときは鍵が無ければエラー。そうでなければ鍵はあれば読む。
+    pub fn new(cfg: Config, require_keys: bool) -> Result<Ctx> {
+        let creds = creds::load(&cfg.aws_profile)?;
+        let keys = match keychain::load()? {
+            Some(m) => Some(Keys::derive(&m)),
+            None if require_keys => bail!("no encryption key in keychain; run `zootoh init` or `zootoh key import`"),
+            None => None,
+        };
+        let s3 = S3 {
+            bucket: cfg.bucket.clone(),
+            region: cfg.region.clone(),
+            creds,
+            sse: cfg.sse.clone(),
+            storage_class: cfg.storage_class.clone(),
+        };
+        Ok(Ctx { cfg, s3, keys })
+    }
+
+    pub fn key(&self, suffix: &str) -> String {
+        if self.cfg.prefix.is_empty() {
+            suffix.to_string()
+        } else {
+            format!("{}/{suffix}", self.cfg.prefix)
+        }
+    }
+
+    pub fn manifest_key(&self) -> String {
+        self.key("manifest")
+    }
+
+    fn keys(&self) -> Result<&Keys> {
+        match &self.keys {
+            Some(k) => Ok(k),
+            None => bail!("this backup is encrypted but no key is in the keychain; run `zootoh key import`"),
+        }
+    }
+
+    fn local_manifest_path(&self) -> Result<PathBuf> {
+        let id = sha256_hex(format!("{}/{}", self.cfg.bucket, self.cfg.prefix).as_bytes());
+        Ok(state_dir()?.join(format!("manifest-{}", &id[..16])))
+    }
+
+    pub fn fetch_remote_manifest(&self) -> Result<Option<Manifest>> {
+        let mk = self.manifest_key();
+        let Some(data) = self.s3.get(&mk, || Ok(Vec::new()))? else { return Ok(None) };
+        if data.starts_with(crypto::MAGIC) {
+            let mut plain = Vec::new();
+            crypto::decrypt_stream(&self.keys()?.content, mk.as_bytes(), &mut &data[..], data.len() as u64, &mut plain)?;
+            Ok(Some(Manifest::parse(&plain)?))
+        } else {
+            Ok(Some(Manifest::parse(&data)?))
+        }
+    }
+
+    fn push_manifest(&self, m: &Manifest) -> Result<()> {
+        let mk = self.manifest_key();
+        let plain = m.serialize();
+        let body = if self.cfg.client_encryption {
+            let mut ct = Vec::new();
+            crypto::encrypt_stream(&self.keys()?.content, mk.as_bytes(), &mut &plain[..], &mut ct)?;
+            ct
+        } else {
+            plain.clone()
+        };
+        let sha = sha256_hex(&body);
+        self.s3.put(&mk, body.len() as u64, &sha, &|| Ok(Box::new(io::Cursor::new(body.clone())) as Box<dyn Read>))?;
+        write_private(&self.local_manifest_path()?, &plain)?;
+        Ok(())
+    }
+}
+
+fn lock() -> Result<File> {
+    let f = OpenOptions::new().create(true).write(true).truncate(false).mode(0o600).open(state_dir()?.join("lock"))?;
+    match f.try_lock() {
+        Ok(()) => Ok(f),
+        Err(TryLockError::WouldBlock) => bail!("another zootoh backup is already running"),
+        Err(TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+fn excluded(name: &[u8], excludes: &[String]) -> bool {
+    excludes.iter().any(|p| glob_match(p.as_bytes(), name))
+}
+
+/// シンボリックリンクはたどらず、通常ファイルだけを集める。
+fn walk(path: &Path, excludes: &[String], out: &mut Vec<PathBuf>, errors: &mut u64) {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("error: {}: {e}", path.display());
+            *errors += 1;
+            return;
+        }
+    };
+    if meta.is_file() {
+        out.push(path.to_path_buf());
+    } else if meta.is_dir() {
+        let rd = match fs::read_dir(path) {
+            Ok(rd) => rd,
+            Err(e) => {
+                eprintln!("error: {}: {e}", path.display());
+                *errors += 1;
+                return;
+            }
+        };
+        for ent in rd {
+            match ent {
+                Ok(ent) => {
+                    if !excluded(ent.file_name().as_bytes(), excludes) {
+                        walk(&ent.path(), excludes, out, errors);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: {}: {e}", path.display());
+                    *errors += 1;
+                }
+            }
+        }
+    }
+}
+
+enum Outcome {
+    Unchanged,
+    Uploaded(u64),
+}
+
+pub fn run(ctx: &Ctx, dry_run: bool) -> Result<i32> {
+    let _lock = lock()?;
+    let local = ctx.local_manifest_path()?;
+    let mut m = match fs::read(&local) {
+        Ok(d) => Manifest::parse(&d)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            eprintln!("no local state; fetching manifest from S3");
+            ctx.fetch_remote_manifest()?.unwrap_or_default()
+        }
+        Err(e) => return Err(e.into()),
+    };
+
+    let mut errors = 0u64;
+    let mut files = Vec::new();
+    for src in &ctx.cfg.sources {
+        walk(src, &ctx.cfg.excludes, &mut files, &mut errors);
+    }
+
+    let mut seen = HashSet::new();
+    let (mut uploaded, mut unchanged, mut bytes, mut since_checkpoint) = (0u64, 0u64, 0u64, 0u32);
+    for path in &files {
+        let key = path.as_os_str().as_bytes().to_vec();
+        match process(ctx, &mut m, path, &key, dry_run) {
+            Ok(Outcome::Unchanged) => unchanged += 1,
+            Ok(Outcome::Uploaded(n)) => {
+                uploaded += 1;
+                bytes += n;
+                since_checkpoint += 1;
+            }
+            Err(e) => {
+                eprintln!("error: {}: {e}", path.display());
+                errors += 1;
+            }
+        }
+        seen.insert(key);
+        if !dry_run && since_checkpoint >= CHECKPOINT_EVERY {
+            ctx.push_manifest(&m)?;
+            since_checkpoint = 0;
+        }
+    }
+
+    let mut newly_gone = 0u64;
+    for (k, e) in m.entries.iter_mut() {
+        let gone = !seen.contains(k);
+        if gone && !e.gone {
+            newly_gone += 1;
+        }
+        e.gone = gone;
+    }
+
+    if !dry_run {
+        ctx.push_manifest(&m)?;
+    }
+    println!(
+        "{}{uploaded} uploaded ({}), {unchanged} unchanged, {newly_gone} newly missing locally, {errors} errors",
+        if dry_run { "[dry run] " } else { "" },
+        human(bytes)
+    );
+    Ok(if errors > 0 { 1 } else { 0 })
+}
+
+fn process(ctx: &Ctx, m: &mut Manifest, path: &Path, key: &[u8], dry_run: bool) -> Result<Outcome> {
+    let meta = fs::symlink_metadata(path)?;
+    let (size, mtime_s, mtime_ns) = (meta.len(), meta.mtime(), meta.mtime_nsec());
+    let want_enc = ctx.cfg.client_encryption;
+
+    if let Some(e) = m.entries.get(key) {
+        if e.size == size && e.mtime_s == mtime_s && e.mtime_ns == mtime_ns && e.encrypted == want_enc {
+            return Ok(Outcome::Unchanged);
+        }
+    }
+    if dry_run {
+        println!("would upload {} ({})", path.display(), human(size));
+        return Ok(Outcome::Uploaded(size));
+    }
+
+    // mtime だけ変わって中身が同じなら送らない
+    let (sha, len) = sha256_file(path)?;
+    if let Some(e) = m.entries.get_mut(key) {
+        if e.sha256 == sha && e.size == len && e.encrypted == want_enc {
+            e.mtime_s = mtime_s;
+            e.mtime_ns = mtime_ns;
+            return Ok(Outcome::Unchanged);
+        }
+    }
+
+    let entry = if want_enc {
+        upload_encrypted(ctx, path, key)?
+    } else {
+        upload_plain(ctx, path, key, &sha, len)?
+    };
+    let entry = Entry { mtime_s, mtime_ns, ..entry };
+    println!("uploaded {} ({})", path.display(), human(entry.size));
+    let n = entry.size;
+    m.entries.insert(key.to_vec(), entry);
+    Ok(Outcome::Uploaded(n))
+}
+
+fn upload_plain(ctx: &Ctx, path: &Path, key: &[u8], sha: &str, len: u64) -> Result<Entry> {
+    let object_key = match std::str::from_utf8(key) {
+        Ok(s) => ctx.key(&format!("files{s}")),
+        Err(_) => ctx.key(&format!("files-hex/{}", hex(key))),
+    };
+    // 送信中にファイルが変わると S3 側で x-amz-content-sha256 が合わず拒否される (次回再送)
+    let p = path.to_path_buf();
+    ctx.s3.put(&object_key, len, sha, &|| Ok(Box::new(File::open(&p)?.take(len)) as Box<dyn Read>))?;
+    Ok(Entry {
+        size: len,
+        mtime_s: 0,
+        mtime_ns: 0,
+        sha256: sha.to_string(),
+        object_key,
+        encrypted: false,
+        gone: false,
+    })
+}
+
+fn upload_encrypted(ctx: &Ctx, path: &Path, key: &[u8]) -> Result<Entry> {
+    let keys = ctx.keys()?;
+    let object_key = ctx.key(&format!("objects/{}", keys.object_id(key)));
+    let tmp_dir = state_dir()?.join("tmp");
+    mkdir_private(&tmp_dir)?;
+    let tmp = tmp_dir.join("upload.part");
+
+    let result = (|| -> Result<Entry> {
+        // 暗号文を一時ファイルに書きつつ、平文と暗号文の両方のハッシュを取る
+        let mut src = HashReader::new(BufReader::new(File::open(path)?));
+        let mut dst = HashWriter::new(BufWriter::new(create_private(&tmp)?));
+        crypto::encrypt_stream(&keys.content, object_key.as_bytes(), &mut src, &mut dst)?;
+        let (plain_sha, plain_len) = src.finish();
+        let (cipher_sha, cipher_len, w) = dst.finish()?;
+        w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        if cipher_len > MAX_PUT {
+            bail!("file too large ({}); multipart upload is not implemented", human(plain_len));
+        }
+        ctx.s3.put(&object_key, cipher_len, &cipher_sha, &|| Ok(Box::new(File::open(&tmp)?) as Box<dyn Read>))?;
+        Ok(Entry {
+            size: plain_len,
+            mtime_s: 0,
+            mtime_ns: 0,
+            sha256: plain_sha,
+            object_key: object_key.clone(),
+            encrypted: true,
+            gone: false,
+        })
+    })();
+    let _ = fs::remove_file(&tmp);
+    result
+}
